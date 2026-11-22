@@ -22,6 +22,7 @@ import {
   type SettingsResponse,
 } from './api';
 import { type Transport, transportOf } from './drivers';
+import { sameBroker, sameHaServer } from './secret-target';
 
 const POLL_MS = 5000;
 
@@ -238,14 +239,21 @@ export class PowerStore {
     const saved = this.#settings?.settings;
     const password = changes.mqtt_password ?? '';
     const token = changes.ha_token ?? '';
+    const next = { ...saved, ...changes };
 
+    // A saved secret is kept only for the address it was saved for.
     return {
-      ...saved,
-      ...changes,
+      ...next,
       mqtt_password: password,
-      keep_password: password === '' && Boolean(saved?.has_password),
+      keep_password:
+        password === '' &&
+        Boolean(saved?.has_password) &&
+        sameBroker(saved, next),
       ha_token: token,
-      keep_ha_token: token === '' && Boolean(saved?.has_ha_token),
+      keep_ha_token:
+        token === '' &&
+        Boolean(saved?.has_ha_token) &&
+        sameHaServer(saved?.ha_url, next.ha_url),
     };
   }
 

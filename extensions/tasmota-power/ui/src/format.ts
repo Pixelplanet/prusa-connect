@@ -33,3 +33,27 @@ export const formatEnergy = (wattHours: number): string =>
 export const formatSpan = (seconds: number): string =>
   formatDuration(seconds) ||
   formatNumber(0, { style: 'unit', unit: 'second', unitDisplay: 'short' });
+
+/**
+ * An amount of money with its label. The label is free text a person set,
+ * so the figure is a plain number and never a currency format.
+ */
+export const formatCost = (value: number, currency: string): string => {
+  const figure = formatNumber(value, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
+  return currency === '' ? figure : `${figure} ${currency}`;
+};
+
+/** A span of seconds in hours, for sums that run to days. */
+export const formatHours = (seconds: number): string =>
+  formatUnit(seconds / 3600, 'h', {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+
+/** A part of a whole, 0 to 1, as a whole percentage. */
+export const formatShare = (part: number): string =>
+  formatNumber(part, { style: 'percent', maximumFractionDigits: 0 });

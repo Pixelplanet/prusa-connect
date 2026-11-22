@@ -1,6 +1,22 @@
 # Changelog
 
-## 0.5.7 - 2026-11-19
+## 0.5.8 - 2026-11-22
+
+- Fix a Home Assistant power sensor that stopped answering. When the sensor is `unavailable` or `unknown`, the plug now shows no power reading and no energy is counted; before, the last reading stood and energy went on counting from it. The sensor's own unit is now read, so a sensor in kW or mW is no longer taken as watts, and a sensor that is no power sensor gives no reading.
+- A saved secret is now used only with the address it was saved for. A save or a connection test that keeps the saved MQTT password, Home Assistant token or plug password but names another address is refused with `INVALID_INPUT` and sends nothing there; the forms ask for the secret again as soon as the address changes. For the MQTT broker, another port or turning TLS off counts as another address. Before, a person who may configure the extension could point a test at a server of their own and receive a secret they never saw.
+- **Power Control** has a second tab, **Energy**. It shows the energy and the cost of all printers or of one printer over a day, a week, a month or a year, a chart of the period, a table of the printers and a table of the prints. **Download CSV** saves the table on screen. Recording starts when this version is installed; earlier use is not filled in.
+- **Settings, Automation** has a new pane, **Energy and cost**: how long records are kept (365 days unless changed), the time zone that days follow, the currency label, the price per kWh and an optional night price with its hours. The first price also covers the energy recorded before it. A later price counts from the moment it is saved, unless you choose to use it for past energy too. Set a price after updating to see cost. With no price, no cost is shown; it is never 0.
+- A server in Docker often runs on UTC. Set the time zone in that pane, or accept the offer on the **Energy** tab, so that days and night hours follow your own clock.
+- The extension now keeps energy per printer in 15-minute steps and every finished print in files under `energy/` in its data directory, about 1 MB per printer per year. Shortening the keep time deletes older records for good.
+- A plug that stopped answering, or whose MQTT broker is not connected, no longer adds energy. Before, its last reading kept counting until the plug came back. This also lowers the session and print figures on the **Now** tab and on the printer's page for such a time.
+- A plug with no meter shows "Not measured" in the **Energy** tab in place of 0 Wh.
+- A print that ended while the extension was not running now ends at the last moment it was seen, and is marked as estimated (`end_estimated`), which the **Prints** table says under its end time.
+- New routes: `GET /energy`, `GET /energy/export`, `GET /energy/settings` and `PUT /energy/settings`. Changing the energy settings takes `configure_resource`. `GET /energy/export` answers CSV text in parts, each with an `as_of` to send back with the next part, so that a record made meanwhile does not move the rows.
+- Energy records are not deleted for their age while the saved energy settings cannot be read, or while fewer than three days of record lie inside the keep time, which is what a server clock that jumped ahead looks like. In the first case the **Energy and cost** pane says so and asks you to check the number of days; saving it ends the hold (`prune_paused` in `GET /energy/settings`).
+- A power, voltage or current value that is not a number, such as the `nan` some plugs send for a sensor with no value, is no longer taken as a reading. Before, the answers that carry that plug's readings were empty until the plug sent a number again. A power reading above 100 kW is not counted as energy.
+- Usage and energy records are now saved when the extension stops, and two saves can no longer share one temporary file. A temporary file that a cut-off save left in the data directory is removed at the next start.
+
+## 0.5.0 - 2026-11-20
 
 - Add multi-plug driver support inside a single unified extension sharing safety interlocks, auto-off cooldown, 30-minute power graph, and session/print energy tracking:
   - **Shelly Gen1 (MQTT)** with `shellies/announce` discovery, online LWT, overpower detection, and per-relay power readings.

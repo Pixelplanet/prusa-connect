@@ -1,6 +1,8 @@
 <!--
   The Automation tab: when a plug cuts the power by itself. The first pane
   holds the rules for every printer, the second each printer's own choice.
+  The third holds what the Energy view counts with: how long records are
+  kept, the time zone, the currency and the price.
 
   A settings pane takes no props, and the host draws it with no heading, so
   each pane names itself.
@@ -33,6 +35,7 @@
   import LinkButton from '../link-button.svelte';
   import { settingsTabHref } from '../links';
   import { powerFor } from '../power.svelte';
+  import EnergySettings from './energy-settings.svelte';
   import { PANE_BODY } from './pane-body';
   import SettingRow from './setting-row.svelte';
 
@@ -337,4 +340,6 @@
       {/if}
     </div>
   </SettingsPane>
+
+  <EnergySettings />
 </div>
