@@ -35,7 +35,7 @@ import (
 const (
 	name    = "tasmota-power"
 	logName = "tasmota-power-control"
-	release = extension.Version("0.5.7")
+	release = extension.Version("0.5.8")
 
 	defaultMQTTPort     = 1883
 	defaultMQTTTLSPort  = 8883
@@ -433,6 +433,10 @@ type PlugTelemetry struct {
 	StateTexts  [4]string `json:"-"`
 	OnlineText  string    `json:"-"`
 	OfflineText string    `json:"-"`
+
+	// meterAt is when PowerWatts was last reported. It is not exported, so it
+	// stays out of every answer, and clone copies it with the struct.
+	meterAt time.Time
 }
 
 func normalizeRelayIndex(idx int) int {
@@ -656,6 +660,11 @@ type PrintPowerRecord struct {
 	EnergyWh    float64    `json:"energy_wh"`
 	AvgWatts    float64    `json:"avg_watts"`
 	PeakWatts   float64    `json:"peak_watts"`
+	// MeteredSec is how long the plug was on with a reading during the print.
+	// EndEstimated says the print ended while nothing was sampled, so its end
+	// is the last sample before that time.
+	MeteredSec   float64 `json:"metered_sec,omitempty"`
+	EndEstimated bool    `json:"end_estimated,omitempty"`
 }
 
 // DeviceUsage holds persisted and live power usage metrics for one printer.
@@ -704,6 +713,21 @@ type module struct {
 	usage          map[string]*DeviceUsage
 	lastUsageSaved time.Time
 	waiters        []*stateWaiter
+
+	// energy is the energy record kept in files (energy.go), and energyHeld
+	// its settings.
+	energy     energyStore
+	energyHeld atomic.Pointer[EnergySettings]
+	// now is the clock. It is nil outside tests, which read time.Now.
+	now func() time.Time
+}
+
+// clock is the time the recorder and the energy routes go by.
+func (m *module) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 func newModule(conn *wirerpc.Conn) *module {
@@ -720,6 +744,10 @@ func newModule(conn *wirerpc.Conn) *module {
 	}
 	def := defaultSettings()
 	m.held.Store(&def)
+	m.energy.pending = make(map[string]map[string]*[slotsPerDay]slotAcc)
+	m.energy.days = make(map[string]*cachedDay)
+	energyDef := defaultEnergySettings()
+	m.energyHeld.Store(&energyDef)
 	return m
 }
 
@@ -820,11 +848,7 @@ func run() error {
 				}, openAPI)
 			},
 			wirerpc.MethodConfigure: wirerpc.ConfigureGranted(func(_ context.Context, sent hostSettings, grants wirerpc.Grants) error {
-				if grants.Data != "" {
-					mod.setDataDir(grants.Data)
-					mod.loadAllConfigs()
-					mod.loadAllUsage()
-				}
+				mod.configureData(grants.Data)
 				mod.setHostConfig(sent, grants)
 
 				effective := mod.startSettings(sent)
@@ -834,6 +858,7 @@ func run() error {
 				return nil
 			}),
 			wirerpc.MethodShutdown: func(context.Context, wirerpc.Call) (any, error) {
+				mod.saveOnExit()
 				mod.disconnectMQTT()
 				return nil, nil
 			},
@@ -860,19 +885,84 @@ func run() error {
 
 	fmt.Fprintf(os.Stderr, "%s %s serving on stdio (pid %d)\n", logName, release, os.Getpid())
 	if err := conn.Serve(ctx); err != nil {
+		mod.saveOnExit()
 		mod.disconnectMQTT()
 		return fmt.Errorf("serve: %w", err)
 	}
+	mod.saveOnExit()
 	mod.disconnectMQTT()
 	return nil
 }
 
 // --- Persistence (in grants.Data) ---
 
-func (m *module) setDataDir(dir string) {
+// setDataDir keeps the granted data directory and says whether it changed.
+func (m *module) setDataDir(dir string) bool {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	changed := m.dataDir != dir
 	m.dataDir = dir
-	m.mu.Unlock()
+	return changed
+}
+
+// configureData takes the data directory plugin.configure granted. The plug
+// assignments are read every time. Usage and energy are read only when the
+// directory changed, so a second plugin.configure keeps what memory holds and
+// has not been saved yet.
+func (m *module) configureData(dir string) {
+	if dir == "" {
+		return
+	}
+	m.mu.RLock()
+	fresh := m.dataDir != dir
+	m.mu.RUnlock()
+	if fresh {
+		// Before the directory is taken into use, so no write of this process
+		// is under way in it.
+		removeStaleTemps(dir)
+	}
+	changed := m.setDataDir(dir)
+	m.loadAllConfigs()
+	if changed {
+		m.loadAllUsage()
+		m.loadEnergy()
+	}
+}
+
+// removeStaleTemps deletes what a write that was cut off left in the data
+// directory. writeFileAtomic writes beside its target under a name of its
+// own, and a process that is stopped before the rename leaves that file
+// behind. Those of settings.json and configs.json hold the saved secrets.
+// Only the temporary names of the four files kept in this directory are
+// touched, also the fixed name earlier versions wrote to.
+func removeStaleTemps(dir string) {
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		for _, target := range []string{settingsFileName, configsFileName, usageFileName, energySettingsFile} {
+			if strings.HasPrefix(name, target+".") {
+				if err := os.Remove(filepath.Join(dir, name)); err != nil {
+					fmt.Fprintf(os.Stderr, "%s: delete %s: %v\n", logName, name, err)
+				}
+				break
+			}
+		}
+	}
+}
+
+// saveOnExit writes what memory still holds when the extension stops. The
+// energy record goes first, like on every tick, so a print is in its own file
+// before usage.json stops naming it as running.
+func (m *module) saveOnExit() {
+	if err := m.saveEnergy(); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: save energy: %v\n", logName, err)
+	}
+	if err := m.saveAllUsage(); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: save usage: %v\n", logName, err)
+	}
 }
 
 func (m *module) loadSettingsFromDisk() (Settings, bool) {
@@ -922,11 +1012,30 @@ func writeJSONAtomic(target string, v any) error {
 	if err != nil {
 		return err
 	}
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	return writeFileAtomic(target, raw)
+}
+
+// writeFileAtomic writes raw beside target under a name of its own, syncs it,
+// and renames it over target, so two writers never share a temporary file.
+func writeFileAtomic(target string, raw []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(target), filepath.Base(target)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, target)
+	tmp := f.Name()
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp, target)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
 
 func (m *module) loadAllConfigs() {
@@ -1241,7 +1350,12 @@ func (m *module) saveConfig(_ context.Context, deviceID string, cfg DeviceConfig
 	cfg = normalizeDeviceConfig(cfg)
 
 	m.mu.Lock()
-	if existing, ok := m.configs[deviceID]; ok && cfg.usesHTTP() && cfg.HTTPHost != "" && cfg.HTTPPassword == "" && keepHTTPPw {
+	if existing, ok := m.configs[deviceID]; ok && cfg.usesHTTP() && cfg.HTTPHost != "" && cfg.HTTPPassword == "" && keepHTTPPw && existing.HTTPPassword != "" {
+		// A saved password is kept only for the plug it was saved for.
+		if !strings.EqualFold(existing.HTTPHost, cfg.HTTPHost) {
+			m.mu.Unlock()
+			return errPlugPasswordRetype
+		}
 		cfg.HTTPPassword = existing.HTTPPassword
 		cfg.HasHTTPPassword = cfg.HTTPPassword != ""
 	}
@@ -1497,11 +1611,10 @@ func (m *module) testBroker(override *Settings) (bool, string, string, string) {
 	saved := m.settings()
 	candidate := saved
 	if override != nil {
-		candidate = *override
-		if candidate.MQTTPassword == "" && candidate.KeepPassword {
-			candidate.MQTTPassword = saved.MQTTPassword
+		candidate = m.applyHostPins(*override)
+		if err := keepPassword(*override, saved, &candidate); err != nil {
+			return false, candidate.brokerURL(), err.Error(), ""
 		}
-		candidate = m.applyHostPins(candidate)
 	}
 
 	if candidate.MQTTBuiltin {
@@ -1967,6 +2080,9 @@ func applyEnergyReading(plug *PlugTelemetry, energy *energyPayload, now time.Tim
 		return
 	}
 	plug.PowerWatts = energy.Power
+	if energy.Power != nil {
+		plug.meterAt = now
+	}
 	plug.Voltage = energy.Voltage
 	plug.CurrentAmps = energy.Current
 	plug.UpdatedAt = &now
@@ -2682,10 +2798,10 @@ func (m *module) checkSafety(ctx context.Context, principal, deviceID string) (p
 	return s, nil
 }
 
-func accumulateEnergy(now, startedAt time.Time, watts float64, dt time.Duration, integrate bool, durationSec *int, energyWh, avgWatts, peakWatts *float64) {
-	if integrate && dt > 0 {
-		*energyWh += watts * dt.Hours()
-	}
+// accumulateEnergy adds wh, the energy of this tick as energyStepLocked
+// decided it, and brings the duration, the peak and the average up to now.
+func accumulateEnergy(now, startedAt time.Time, watts, wh float64, durationSec *int, energyWh, avgWatts, peakWatts *float64) {
+	*energyWh += wh
 	*durationSec = int(now.Sub(startedAt).Seconds())
 	if watts > *peakWatts {
 		*peakWatts = watts
@@ -2712,23 +2828,32 @@ func (m *module) updateDeviceUsage(deviceID string, cfg DeviceConfig, safety pri
 	}
 
 	watts := 0.0
-	if plugOn && p.PowerWatts != nil && *p.PowerWatts >= 0 {
-		watts = *p.PowerWatts
+	if w, ok := meterWatts(p); ok && plugOn {
+		watts = w
 	}
 
-	now := time.Now()
+	now := m.clock()
 	u := m.usage[deviceID]
 	if u == nil {
 		u = &DeviceUsage{}
 		m.usage[deviceID] = u
 	}
 
+	// prevSampleAt is the sample before this tick. A print that is found
+	// ended after a long time with no sample ended somewhere in that time.
+	prevSampleAt := u.LastSampleAt
 	sampleDue := u.LastSampleAt.IsZero() || now.Sub(u.LastSampleAt) >= 2*time.Second
 	var dt time.Duration
+	// step is what this tick adds. The session, the print and the 15-minute
+	// slot all take it, so they never disagree. It is zero when no sample is
+	// due.
+	var step energyStep
 	if sampleDue {
 		if !u.LastSampleAt.IsZero() && now.After(u.LastSampleAt) && now.Sub(u.LastSampleAt) <= 2*time.Minute {
 			dt = now.Sub(u.LastSampleAt)
 		}
+		step = m.energyStepLocked(cfg, p, now, dt, plugOn)
+		m.recordEnergyLocked(deviceID, now.Add(-dt), now, step)
 		u.LastSampleAt = now
 		u.History = append(u.History, PowerSample{
 			Timestamp: now.Unix(),
@@ -2742,11 +2867,12 @@ func (m *module) updateDeviceUsage(deviceID string, cfg DeviceConfig, safety pri
 			u.Session = &PowerSession{
 				Active:    true,
 				StartedAt: now,
+				EnergyWh:  step.wh,
 				PeakWatts: watts,
 			}
 			dirtyDisk = true
 		} else {
-			accumulateEnergy(now, u.Session.StartedAt, watts, dt, sampleDue,
+			accumulateEnergy(now, u.Session.StartedAt, watts, step.wh,
 				&u.Session.DurationSec, &u.Session.EnergyWh, &u.Session.AvgWatts, &u.Session.PeakWatts)
 		}
 	} else if plugOff && u.Session != nil && u.Session.Active {
@@ -2770,8 +2896,19 @@ func (m *module) updateDeviceUsage(deviceID string, cfg DeviceConfig, safety pri
 		}
 		u.CurrentPrint.Active = false
 		ended := now
+		if !prevSampleAt.IsZero() && now.Sub(prevSampleAt) > 2*time.Minute {
+			// Nothing was sampled for a while, for one because the extension
+			// was not running. The print ended in that time, and the last
+			// sample is the latest moment it is known to have run.
+			ended = prevSampleAt
+			if ended.Before(u.CurrentPrint.StartedAt) {
+				ended = u.CurrentPrint.StartedAt
+			}
+			u.CurrentPrint.EndEstimated = true
+		}
 		u.CurrentPrint.EndedAt = &ended
-		u.CurrentPrint.DurationSec = int(now.Sub(u.CurrentPrint.StartedAt).Seconds())
+		u.CurrentPrint.DurationSec = int(ended.Sub(u.CurrentPrint.StartedAt).Seconds())
+		u.CurrentPrint.MeteredSec = math.Round(u.CurrentPrint.MeteredSec)
 		if u.CurrentPrint.DurationSec > 0 {
 			u.CurrentPrint.AvgWatts = u.CurrentPrint.EnergyWh / (float64(u.CurrentPrint.DurationSec) / 3600.0)
 		}
@@ -2790,6 +2927,7 @@ func (m *module) updateDeviceUsage(deviceID string, cfg DeviceConfig, safety pri
 		if len(u.PrintHistory) > maxPrintHistory {
 			u.PrintHistory = u.PrintHistory[:maxPrintHistory]
 		}
+		m.queuePrintLocked(deviceID, doneCopy)
 		dirtyDisk = true
 	}
 
@@ -2807,7 +2945,11 @@ func (m *module) updateDeviceUsage(deviceID string, cfg DeviceConfig, safety pri
 				FileName:  fileName,
 				Active:    true,
 				StartedAt: now,
+				EnergyWh:  step.wh,
 				PeakWatts: watts,
+			}
+			if step.metered {
+				u.CurrentPrint.MeteredSec = dt.Seconds()
 			}
 			dirtyDisk = true
 		} else {
@@ -2818,8 +2960,11 @@ func (m *module) updateDeviceUsage(deviceID string, cfg DeviceConfig, safety pri
 				u.CurrentPrint.FileName = safety.JobFile
 				dirtyDisk = true
 			}
-			accumulateEnergy(now, u.CurrentPrint.StartedAt, watts, dt, plugOn && sampleDue,
+			accumulateEnergy(now, u.CurrentPrint.StartedAt, watts, step.wh,
 				&u.CurrentPrint.DurationSec, &u.CurrentPrint.EnergyWh, &u.CurrentPrint.AvgWatts, &u.CurrentPrint.PeakWatts)
+			if step.metered {
+				u.CurrentPrint.MeteredSec += dt.Seconds()
+			}
 		}
 	} else if u.CurrentPrint != nil && u.CurrentPrint.Active {
 		finalizeCurrentPrint("")
@@ -3054,6 +3199,7 @@ func (m *module) stepAutoOff(ctx context.Context) {
 	m.mu.RUnlock()
 
 	if len(assigned) == 0 {
+		m.flushEnergyIfDue()
 		return
 	}
 
@@ -3113,6 +3259,10 @@ func (m *module) stepAutoOff(ctx context.Context) {
 		_ = m.saveConfig(ctx, deviceID, cfg)
 	}
 
+	// The energy record is written before usage.json. After a crash between
+	// the two, usage.json still names the print as running; the restart ends
+	// it again and the print store keeps the copy it already has.
+	m.flushEnergyIfDue()
 	if anyDirty || (hasActiveUsage && m.shouldPeriodicSaveUsage(60*time.Second)) {
 		if err := m.saveAllUsage(); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: save usage: %v\n", logName, err)
@@ -3350,7 +3500,22 @@ func (m *module) buildOverview(opts overviewOptions) overviewResponse {
 // visibleDevices reads the printers principal may see, so a list this module
 // answers never names a printer the caller could not open.
 func (m *module) visibleDevices(ctx context.Context, principal string) (map[string]bool, error) {
-	seen := make(map[string]bool)
+	names, err := m.visiblePrinters(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(names))
+	for id := range names {
+		seen[id] = true
+	}
+	return seen, nil
+}
+
+// visiblePrinters reads the printers principal may see with their names, the
+// id where a printer has none. An empty principal is the module itself, which
+// is every printer Connect lists.
+func (m *module) visiblePrinters(ctx context.Context, principal string) (map[string]string, error) {
+	seen := make(map[string]string)
 	for offset := 0; ; {
 		page, err := m.devices.List(ctx, deviceapi.ListParams{
 			Principal: principal,
@@ -3361,7 +3526,10 @@ func (m *module) visibleDevices(ctx context.Context, principal string) (map[stri
 			return nil, err
 		}
 		for _, dev := range page.Items {
-			seen[dev.ID] = true
+			seen[dev.ID] = dev.Name
+			if dev.Name == "" {
+				seen[dev.ID] = dev.ID
+			}
 		}
 		offset += len(page.Items)
 		if len(page.Items) == 0 || offset >= page.Total {
@@ -3411,6 +3579,7 @@ func (m *module) buildStatus(ctx context.Context, principal, deviceID string) (s
 
 	if cfg.configured() {
 		if dirty, _ := m.updateDeviceUsage(deviceID, cfg, safety); dirty {
+			m.flushEnergyIfDue()
 			_ = m.saveAllUsage()
 		}
 	}
@@ -3501,13 +3670,12 @@ func (m *module) routes() http.Handler {
 			return
 		}
 		current := m.settings()
-		if body.MQTTPassword == "" && body.KeepPassword {
-			body.MQTTPassword = current.MQTTPassword
-		}
-		if body.HAToken == "" && body.KeepHAToken {
-			body.HAToken = current.HAToken
-		}
 		next := m.applyHostPins(body)
+		// A saved secret is kept only for the address it was saved for.
+		if err := errors.Join(keepPassword(body, current, &next), keepHAToken(body, current, &next)); err != nil {
+			refuse(w, r, InvalidInput.New(err.Error()))
+			return
+		}
 		// A save that turns the built-in broker on or changes its user name
 		// or password needs both. An install from before 0.5.0 that runs the
 		// built-in broker without them can still save its other settings;
@@ -3629,6 +3797,8 @@ func (m *module) routes() http.Handler {
 		answer(w, http.StatusOK, resp)
 	})
 
+	m.energyRoutes(mux)
+
 	mux.HandleFunc("GET /devices/{device_id}", func(w http.ResponseWriter, r *http.Request) {
 		deviceID := r.PathValue("device_id")
 		principal := m.principalOf(r)
@@ -3681,6 +3851,10 @@ func (m *module) routes() http.Handler {
 			}
 		}
 		if err := m.saveConfig(r.Context(), deviceID, body); err != nil {
+			if errors.Is(err, errPlugPasswordRetype) {
+				refuse(w, r, InvalidInput.New(err.Error()))
+				return
+			}
 			refuse(w, r, InternalError.New(err.Error()))
 			return
 		}

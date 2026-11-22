@@ -193,6 +193,58 @@ func TestGenericMQTTDriver(t *testing.T) {
 	}
 }
 
+// "nan" and "inf" parse as numbers, and are what some firmware sends for a
+// sensor with no value. They are no reading.
+func TestAReadingThatIsNotANumberIsNotTaken(t *testing.T) {
+	for _, text := range []string{"nan", "NaN", "inf", "-Inf", "+Infinity", "1e999", "", "12 W", "unavailable"} {
+		if v, ok := parseReading(text); ok {
+			t.Errorf("parseReading(%q) = %v, want no reading", text, v)
+		}
+		if v, ok := extractFloat(text); ok {
+			t.Errorf("extractFloat(%q) = %v, want no reading", text, v)
+		}
+	}
+	if v, ok := parseReading(" 64.2 "); !ok || v != 64.2 {
+		t.Errorf("parseReading of 64.2 = %v, %v", v, ok)
+	}
+	if v, ok := parseReading("-0.5"); !ok || v != -0.5 {
+		t.Errorf("parseReading of -0.5 = %v, %v", v, ok)
+	}
+
+	m := newModule(nil)
+	generic := normalizeDeviceConfig(DeviceConfig{
+		Driver:           DriverGenericMQTT,
+		MQTTCommandTopic: "home/printer/set",
+		MQTTStateTopic:   "home/printer/state",
+		MQTTPowerTopic:   "home/printer/power",
+	})
+	beken := normalizeDeviceConfig(DeviceConfig{Driver: DriverOpenBeken, TasmotaTopic: "obk_printer", RelayIndex: 1})
+	m.mu.Lock()
+	m.configs["dev-gen"] = generic
+	m.configs["dev-obk"] = beken
+	m.mu.Unlock()
+
+	now := time.Now()
+	for _, topic := range []string{"home/printer/power", "obk_printer/power/get", "obk_printer/voltage/get", "obk_printer/current/get"} {
+		m.handleDriverMQTTPacket(topic, []byte("42.5"), now)
+		for _, payload := range []string{"nan", "NaN", "inf", "-inf"} {
+			m.handleDriverMQTTPacket(topic, []byte(payload), now)
+		}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	gen, obk := m.plugs[generic.plugKey()], m.plugs[beken.plugKey()]
+	if gen == nil || gen.PowerWatts == nil || *gen.PowerWatts != 42.5 {
+		t.Fatalf("the generic plug holds %+v, want the last number", gen)
+	}
+	if obk == nil || obk.PowerWatts == nil || *obk.PowerWatts != 42.5 || obk.Voltage == nil || *obk.Voltage != 42.5 || obk.CurrentAmps == nil || *obk.CurrentAmps != 42.5 {
+		t.Fatalf("the OpenBeken plug holds %+v, want the last numbers", obk)
+	}
+	if _, err := json.Marshal([]*PlugTelemetry{gen, obk}); err != nil {
+		t.Fatalf("the plugs cannot be answered as JSON: %v", err)
+	}
+}
+
 func TestShellyHTTPGen2AndGen1Driver(t *testing.T) {
 	// 1. Shelly Gen2+ RPC
 	gen2On := false
@@ -333,6 +385,63 @@ func TestHomeAssistantDriver(t *testing.T) {
 	m.mu.RUnlock()
 	if plug == nil || plug.relayState(1) != "ON" || plug.FriendlyName != "Prusa XL Plug" || plug.PowerWatts == nil || *plug.PowerWatts != 118.5 {
 		t.Fatalf("unexpected HA plug telemetry: %+v", plug)
+	}
+}
+
+func TestHomeAssistantPowerSensorUnitAndLoss(t *testing.T) {
+	state, unit := "0.25", "kW"
+	haSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/states/switch.plug":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "on"})
+		case "/api/states/sensor.plug_power":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": state, "attributes": map[string]any{"unit_of_measurement": unit},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer haSrv.Close()
+
+	m := newModule(nil)
+	s := normalizeSettings(Settings{HAURL: haSrv.URL, HAToken: "t"})
+	m.held.Store(&s)
+	cfg := normalizeDeviceConfig(DeviceConfig{
+		Driver:          DriverHomeAssistant,
+		HAEntityID:      "switch.plug",
+		HAPowerEntityID: "sensor.plug_power",
+	})
+	watts := func() *float64 {
+		t.Helper()
+		if err := m.pollHomeAssistantPlug(context.Background(), cfg); err != nil {
+			t.Fatalf("poll HA: %v", err)
+		}
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.plugs[cfg.plugKey()].PowerWatts
+	}
+
+	if w := watts(); w == nil || *w != 250 {
+		t.Fatalf("0.25 kW must read as 250 W, got %v", w)
+	}
+	state, unit = "1500", "mW"
+	if w := watts(); w == nil || *w != 1.5 {
+		t.Fatalf("1500 mW must read as 1.5 W, got %v", w)
+	}
+	for _, lost := range []string{"unavailable", "unknown"} {
+		state, unit = "80", "W"
+		if w := watts(); w == nil || *w != 80 {
+			t.Fatalf("80 W must read as 80 W, got %v", w)
+		}
+		state = lost
+		if w := watts(); w != nil {
+			t.Fatalf("a sensor that is %s must leave no reading, got %v", lost, *w)
+		}
+	}
+	state, unit = "3", "kWh"
+	if w := watts(); w != nil {
+		t.Fatalf("an energy sensor is no power reading, got %v", *w)
 	}
 }
 

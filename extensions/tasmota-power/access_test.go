@@ -66,6 +66,7 @@ var guardedRoutes = []routeCase{
 	{"POST", "/ha/test", `{}`, mayConfigure},
 	{"POST", "/discover", ``, mayConfigure},
 	{"GET", "/assignments", ``, mayConfigure},
+	{"PUT", "/energy/settings", `{}`, mayConfigure},
 	{"PUT", "/devices/p1/config", `{}`, mayConfigureDevice},
 	{"POST", "/devices/p1/power", `{"action":"on"}`, mayOperate},
 	{"POST", "/devices/p1/auto-off", `{"enabled":true}`, mayOperate},

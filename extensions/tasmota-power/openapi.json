@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "tasmota-power",
-    "version": "0.5.7",
+    "version": "0.5.8",
     "description": "Multi-driver smart plug control and energy monitoring per printer (Tasmota, Shelly Gen1/Gen2+, Zigbee2MQTT, ESPHome, OpenBeken, Generic MQTT, and Home Assistant)."
   },
   "paths": {
@@ -126,6 +126,207 @@
             }
           }
         ]
+      }
+    },
+    "/energy": {
+      "get": {
+        "operationId": "get-energy-report",
+        "summary": "Read the energy and the cost of a day, a week, a month or a year",
+        "description": "Returns the energy the plugs recorded in the period, summed for every part of it, for each printer and for each print that ended in it, with the cost at the price each quarter hour had. Days and night hours follow the site time zone of the energy settings. Three facts stay apart: no record (observed_sec is 0), a plug that was on but not measured (metered_sec is 0 while on_sec is not), and a measured figure, which may be a real zero. Every cost is null while no price is set. The host takes view_resource on the module before this is called. Any caller the host lets see the module. The answer holds only printers the caller may see, and a printer the caller may not see is read as no filter.",
+        "parameters": [
+          {
+            "name": "span",
+            "in": "query",
+            "required": false,
+            "description": "The period: day, week (Monday to Sunday), month or year. Without it, month.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "day",
+                "week",
+                "month",
+                "year"
+              ]
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "required": false,
+            "description": "A site day inside the wanted period, as YYYY-MM-DD. Without it, and for a day in the future, the current site day.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "device",
+            "in": "query",
+            "required": false,
+            "description": "A printer id, to narrow the figures to one printer. An id the caller may not see, or an unknown id, is read as no filter.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The energy report of the period",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnergyReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/energy/export": {
+      "get": {
+        "operationId": "get-energy-export",
+        "summary": "Read one part of the period as CSV text",
+        "description": "Returns the rows of GET /energy without its caps, as CSV text inside JSON: UTF-8, CRLF, comma, RFC 4180 quoting, dot decimals, times as site wall clock with offset. One part holds at most 2000 rows and at most 600 KB, so an answer stays under the host's bound of 1 MiB. Ask again with offset set to next_offset until next_offset is 0, which ends the file, and join the parts. Send the as_of of the first part with every later part: the parts are then read for one moment, and a print that ends during the download does not move the rows. Only the part at offset 0 starts with the header row. A text cell that starts with =, +, -, @, a tab or a carriage return gets a leading apostrophe. An empty cell is no price in cost and currency, and not measured in energy_kwh. The host takes view_resource on the module before this is called. Any caller the host lets see the module. The answer holds only printers the caller may see, and a printer the caller may not see is read as no filter.",
+        "parameters": [
+          {
+            "name": "span",
+            "in": "query",
+            "required": false,
+            "description": "The period: day, week (Monday to Sunday), month or year. Without it, month.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "day",
+                "week",
+                "month",
+                "year"
+              ]
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "required": false,
+            "description": "A site day inside the wanted period, as YYYY-MM-DD. Without it, and for a day in the future, the current site day.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "device",
+            "in": "query",
+            "required": false,
+            "description": "A printer id, to narrow the figures to one printer. An id the caller may not see, or an unknown id, is read as no filter.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "table",
+            "in": "query",
+            "required": false,
+            "description": "Which table: periods (one row per part of the period and printer) or prints (one row per print that ended in the period). Without it, periods.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "periods",
+                "prints"
+              ]
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "The row to start at, from next_offset of the part before. Without it, 0.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "as_of",
+            "in": "query",
+            "required": false,
+            "description": "The as_of of the first part, in unix seconds, to read a later part for the same moment. Without it, now. A value in the future or more than an hour old is refused with INVALID_INPUT.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One part of the CSV file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnergyExport"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/energy/settings": {
+      "get": {
+        "operationId": "get-energy-settings",
+        "summary": "Get the energy settings",
+        "description": "Returns how long energy records are kept, the site time zone, the currency label and the prices with the moment each counts from. A caller who may see the module may read the price, since the page shows cost. The host takes view_resource on the module before this is called.",
+        "responses": {
+          "200": {
+            "description": "The energy settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnergySettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      },
+      "put": {
+        "operationId": "put-energy-settings",
+        "summary": "Change the energy settings",
+        "description": "Changes the fields that are sent and keeps the others; an empty object changes nothing. The body is at most 16 KiB. The first price ever saved covers all earlier records. A later price counts from the quarter hour it is saved in, or replaces every earlier price with price_from set to start. A shorter keep_days that deletes records needs shorten, and deletes them at once. While prune_paused is true, any keep_days that deletes records needs shorten. A value that is refused answers INVALID_INPUT and saves nothing. The host takes view_resource on the module before this is called, and the module asks the host whether the caller holds configure_resource. A caller who does not is refused with FORBIDDEN (403).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnergySettingsChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The energy settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnergySettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
       }
     },
     "/devices/{device_id}": {
@@ -313,6 +514,14 @@
           },
           "peak_watts": {
             "type": "number"
+          },
+          "metered_sec": {
+            "type": "number",
+            "description": "Seconds of the print the plug was on with a power reading."
+          },
+          "end_estimated": {
+            "type": "boolean",
+            "description": "The print ended while nothing was sampled, so ended_at is the last sample before that time."
           }
         }
       },
@@ -450,6 +659,504 @@
           "can_configure": {
             "type": "boolean",
             "description": "Whether the caller may change plugs and connections."
+          }
+        }
+      },
+      "EnergyFigures": {
+        "type": "object",
+        "properties": {
+          "energy_wh": {
+            "type": "number",
+            "description": "Measured energy in watt-hours."
+          },
+          "night_wh": {
+            "type": "number",
+            "description": "The part of energy_wh that fell into night hours. 0 while no night price counts."
+          },
+          "cost": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "The cost in the currency of the settings, rounded to 4 decimals. null while no price is set."
+          },
+          "observed_sec": {
+            "type": "integer",
+            "description": "Seconds the plug answered, on or off. 0 means no record."
+          },
+          "on_sec": {
+            "type": "integer",
+            "description": "Seconds the plug was on."
+          },
+          "metered_sec": {
+            "type": "integer",
+            "description": "Seconds the plug was on with a power reading. 0 while on_sec is not means not measured."
+          }
+        }
+      },
+      "EnergyPoint": {
+        "type": "object",
+        "description": "One part of the period.",
+        "properties": {
+          "start": {
+            "type": "string",
+            "description": "The start of the part, with the site offset.",
+            "format": "date-time"
+          },
+          "day": {
+            "type": "string",
+            "description": "The site date of start.",
+            "format": "date"
+          },
+          "hour": {
+            "type": "integer",
+            "description": "The site hour of start. 0 unless span is day."
+          },
+          "energy_wh": {
+            "type": "number",
+            "description": "Measured energy in watt-hours."
+          },
+          "night_wh": {
+            "type": "number",
+            "description": "The part of energy_wh that fell into night hours. 0 while no night price counts."
+          },
+          "cost": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "The cost in the currency of the settings, rounded to 4 decimals. null while no price is set."
+          },
+          "observed_sec": {
+            "type": "integer",
+            "description": "Seconds the plug answered, on or off. 0 means no record."
+          },
+          "on_sec": {
+            "type": "integer",
+            "description": "Seconds the plug was on."
+          },
+          "metered_sec": {
+            "type": "integer",
+            "description": "Seconds the plug was on with a power reading. 0 while on_sec is not means not measured."
+          }
+        }
+      },
+      "EnergyPrinter": {
+        "type": "object",
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "The printer's name, the id where it has none."
+          },
+          "energy_wh": {
+            "type": "number",
+            "description": "Measured energy in watt-hours."
+          },
+          "night_wh": {
+            "type": "number",
+            "description": "The part of energy_wh that fell into night hours. 0 while no night price counts."
+          },
+          "cost": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "The cost in the currency of the settings, rounded to 4 decimals. null while no price is set."
+          },
+          "observed_sec": {
+            "type": "integer",
+            "description": "Seconds the plug answered, on or off. 0 means no record."
+          },
+          "on_sec": {
+            "type": "integer",
+            "description": "Seconds the plug was on."
+          },
+          "metered_sec": {
+            "type": "integer",
+            "description": "Seconds the plug was on with a power reading. 0 while on_sec is not means not measured."
+          },
+          "prints": {
+            "type": "integer",
+            "description": "Prints of this printer that ended in the period."
+          }
+        }
+      },
+      "EnergyPrint": {
+        "type": "object",
+        "description": "One print that ended in the period. Its energy is priced by its printer's own quarter hours between its start and its end.",
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "file_name": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ended_local": {
+            "type": "string",
+            "description": "ended_at as site wall clock, such as 2026-11-18T14:05:00."
+          },
+          "duration_sec": {
+            "type": "integer"
+          },
+          "energy_wh": {
+            "type": "number"
+          },
+          "night_wh": {
+            "type": "number"
+          },
+          "cost": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "null while no price is set."
+          },
+          "metered_sec": {
+            "type": "integer",
+            "description": "Seconds of the print with a power reading. 0 means not measured."
+          },
+          "peak_watts": {
+            "type": "number"
+          },
+          "end_estimated": {
+            "type": "boolean",
+            "description": "The print ended while nothing was sampled."
+          }
+        }
+      },
+      "EnergyReport": {
+        "type": "object",
+        "properties": {
+          "span": {
+            "type": "string",
+            "description": "day, week, month or year."
+          },
+          "at": {
+            "type": "string",
+            "description": "The first site day of the period.",
+            "format": "date"
+          },
+          "prev_at": {
+            "type": "string",
+            "description": "The first day of the period before, empty when that period ends before earliest."
+          },
+          "next_at": {
+            "type": "string",
+            "description": "The first day of the period after, empty when this period holds the current day."
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "earliest": {
+            "type": "string",
+            "description": "The oldest site day still kept, empty with no record."
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "The site time zone as an IANA name, empty when days follow the server clock."
+          },
+          "zone_set": {
+            "type": "boolean"
+          },
+          "utc_offset_sec": {
+            "type": "integer",
+            "description": "The offset of the site zone from UTC now, in seconds."
+          },
+          "keep_days": {
+            "type": "integer"
+          },
+          "currency": {
+            "type": "string",
+            "description": "A label. Nothing is converted."
+          },
+          "price_set": {
+            "type": "boolean"
+          },
+          "night": {
+            "type": "boolean",
+            "description": "A price with a night price counts somewhere in the period."
+          },
+          "price_changed": {
+            "type": "boolean",
+            "description": "More than one price counts in the period."
+          },
+          "device": {
+            "type": "string",
+            "description": "The printer the figures are narrowed to, empty for all printers."
+          },
+          "recording": {
+            "type": "boolean",
+            "description": "false when the extension was given no data directory."
+          },
+          "can_configure": {
+            "type": "boolean",
+            "description": "Whether the caller may change the energy settings, for what a page offers."
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EnergyPoint"
+            },
+            "description": "Every part of the period, also the empty ones: hours of a day, days of a week or a month, months of a year."
+          },
+          "total": {
+            "$ref": "#/components/schemas/EnergyFigures"
+          },
+          "previous": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EnergyFigures"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The period before. null when it has no observed time."
+          },
+          "printers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EnergyPrinter"
+            },
+            "description": "The printers with a record in the period, most energy first, not narrowed by device, at most 500."
+          },
+          "printers_total": {
+            "type": "integer"
+          },
+          "removed": {
+            "type": "integer",
+            "description": "Printers with a record in the period that Connect no longer lists. They are left out of every figure."
+          },
+          "prints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EnergyPrint"
+            },
+            "description": "The prints that ended in the period, newest first, at most 200."
+          },
+          "prints_total": {
+            "type": "integer"
+          },
+          "prints_wh": {
+            "type": "number",
+            "description": "Over all prints of the period."
+          },
+          "prints_cost": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Over all prints of the period. null while no price is set."
+          },
+          "prints_dropped": {
+            "type": "integer",
+            "description": "Prints that were not kept, because a printer's month held 5000 already."
+          }
+        }
+      },
+      "EnergyExport": {
+        "type": "object",
+        "properties": {
+          "file_name": {
+            "type": "string",
+            "description": "A name for the joined file, such as power-energy-month-2026-11-01.csv."
+          },
+          "csv": {
+            "type": "string",
+            "description": "CSV text. The part at offset 0 starts with the header row."
+          },
+          "next_offset": {
+            "type": "integer",
+            "description": "The offset of the next part. 0: this was the last part."
+          },
+          "as_of": {
+            "type": "integer",
+            "description": "The moment the rows are read for, in unix seconds. Slots that start later and prints that ended later are left out. Send it back with every later part."
+          }
+        }
+      },
+      "EnergyTariff": {
+        "type": "object",
+        "description": "A price and the moment it counts from.",
+        "properties": {
+          "from": {
+            "type": "integer",
+            "description": "Unix seconds of the quarter hour the price counts from. 0: from the first record."
+          },
+          "price": {
+            "type": "number",
+            "description": "Per kWh."
+          },
+          "night": {
+            "type": "boolean"
+          },
+          "night_price": {
+            "type": "number",
+            "description": "Per kWh, during the night hours."
+          },
+          "night_start": {
+            "type": "integer",
+            "description": "The hour the night starts, 0 to 23, in the site zone."
+          },
+          "night_end": {
+            "type": "integer",
+            "description": "The hour the night ends, 0 to 23. It may be before night_start."
+          }
+        }
+      },
+      "EnergyPrice": {
+        "type": "object",
+        "properties": {
+          "price": {
+            "type": "number",
+            "description": "Per kWh, 0 to 1000.",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "night": {
+            "type": "boolean",
+            "description": "Use night_price during the night hours."
+          },
+          "night_price": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "night_start": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 23
+          },
+          "night_end": {
+            "type": "integer",
+            "description": "Must differ from night_start.",
+            "minimum": 0,
+            "maximum": 23
+          }
+        }
+      },
+      "EnergySettings": {
+        "type": "object",
+        "properties": {
+          "keep_days": {
+            "type": "integer",
+            "description": "Days energy records are kept."
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "The site time zone as an IANA name, empty when days follow the server clock."
+          },
+          "zone_set": {
+            "type": "boolean"
+          },
+          "utc_offset_sec": {
+            "type": "integer"
+          },
+          "currency": {
+            "type": "string",
+            "description": "A label shown with every cost."
+          },
+          "price": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EnergyPrice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest price. null with no price."
+          },
+          "price_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the newest price started to count. null with no price, and for a price that covers every record."
+          },
+          "tariffs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EnergyTariff"
+            },
+            "description": "Every price, oldest first. Empty with no price."
+          },
+          "recording": {
+            "type": "boolean",
+            "description": "false when the extension was given no data directory."
+          },
+          "recording_since": {
+            "type": "string",
+            "description": "The UTC date of the oldest day on record, empty when there is none."
+          },
+          "prune_paused": {
+            "type": "boolean",
+            "description": "true while no record is deleted for its age, because the saved energy settings could not be read and keep_days is the default. A change that carries keep_days ends it."
+          }
+        }
+      },
+      "EnergySettingsChange": {
+        "type": "object",
+        "description": "A field that is not sent keeps its saved value.",
+        "properties": {
+          "keep_days": {
+            "type": "integer",
+            "minimum": 7,
+            "maximum": 3650
+          },
+          "shorten": {
+            "type": "boolean",
+            "description": "Needed when a smaller keep_days deletes records."
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "An IANA name such as Europe/Prague, or empty to follow the server clock."
+          },
+          "currency": {
+            "type": "string",
+            "description": "At most 8 characters.",
+            "maxLength": 8
+          },
+          "price": {
+            "$ref": "#/components/schemas/EnergyPrice"
+          },
+          "price_from": {
+            "type": "string",
+            "description": "now: the price counts from this quarter hour on. start: it replaces every earlier price. Without it, now.",
+            "enum": [
+              "now",
+              "start"
+            ]
+          },
+          "clear_price": {
+            "type": "boolean",
+            "description": "Removes every price. Refused together with price."
           }
         }
       },

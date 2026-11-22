@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -360,8 +361,9 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 					handled = true
 				}
 			case len(parts) == 5 && parts[2] == "relay" && parts[4] == "power":
-				if w, err := strconv.ParseFloat(payload, 64); err == nil {
+				if w, ok := parseReading(payload); ok {
 					plug.PowerWatts = &w
+					plug.meterAt = now
 					plug.UpdatedAt = &now
 					handled = true
 				}
@@ -410,6 +412,7 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 					}
 					if st.APower != nil {
 						plug.PowerWatts = st.APower
+						plug.meterAt = now
 					}
 					if st.Voltage != nil {
 						plug.Voltage = st.Voltage
@@ -452,6 +455,7 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 					}
 					if v, ok := extractFloat(obj["power"]); ok {
 						plug.PowerWatts = &v
+						plug.meterAt = now
 					}
 					if v, ok := extractFloat(obj["voltage"]); ok {
 						plug.Voltage = &v
@@ -510,21 +514,22 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 				}
 				handled = true
 			} else if msgTopic == name+"/power/get" {
-				if w, err := strconv.ParseFloat(payload, 64); err == nil {
+				if w, ok := parseReading(payload); ok {
 					plug := m.ensureDriverPlugLocked(key, d, name)
 					plug.PowerWatts = &w
+					plug.meterAt = now
 					plug.UpdatedAt = &now
 					handled = true
 				}
 			} else if msgTopic == name+"/voltage/get" {
-				if v, err := strconv.ParseFloat(payload, 64); err == nil {
+				if v, ok := parseReading(payload); ok {
 					plug := m.ensureDriverPlugLocked(key, d, name)
 					plug.Voltage = &v
 					plug.UpdatedAt = &now
 					handled = true
 				}
 			} else if msgTopic == name+"/current/get" {
-				if a, err := strconv.ParseFloat(payload, 64); err == nil {
+				if a, ok := parseReading(payload); ok {
 					plug := m.ensureDriverPlugLocked(key, d, name)
 					plug.CurrentAmps = &a
 					plug.UpdatedAt = &now
@@ -580,11 +585,13 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 					if json.Unmarshal(payloadBytes, &obj) == nil {
 						if w, ok := extractFloat(obj[cfg.MQTTPowerJSONKey]); ok {
 							plug.PowerWatts = &w
+							plug.meterAt = now
 							plug.UpdatedAt = &now
 						}
 					}
-				} else if w, err := strconv.ParseFloat(payload, 64); err == nil {
+				} else if w, ok := parseReading(payload); ok {
 					plug.PowerWatts = &w
+					plug.meterAt = now
 					plug.UpdatedAt = &now
 				}
 				handled = true
@@ -666,6 +673,18 @@ func normalizeGenericBoolState(raw string) (string, bool) {
 	}
 }
 
+// parseReading reads a number a plug reported as text. "nan" and "inf" parse
+// as numbers, and are what some firmware sends for a sensor with no value.
+// They are no reading: a sum that took one in would never be a number again,
+// and JSON cannot hold them.
+func parseReading(text string) (float64, bool) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
 func extractFloat(v any) (float64, bool) {
 	switch n := v.(type) {
 	case float64:
@@ -673,8 +692,7 @@ func extractFloat(v any) (float64, bool) {
 	case int:
 		return float64(n), true
 	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
-		return f, err == nil
+		return parseReading(n)
 	default:
 		return 0, false
 	}
@@ -896,6 +914,7 @@ func (m *module) pollShellyHTTPPlug(ctx context.Context, cfg DeviceConfig) error
 			plug.setRelayState(relay, state)
 			if gen2.APower != nil {
 				plug.PowerWatts = gen2.APower
+				plug.meterAt = now
 			}
 			if gen2.Voltage != nil {
 				plug.Voltage = gen2.Voltage
@@ -943,6 +962,7 @@ func (m *module) pollShellyHTTPPlug(ctx context.Context, cfg DeviceConfig) error
 				if len(gen1.Meters) > zeroIdx {
 					w := gen1.Meters[zeroIdx].Power
 					plug.PowerWatts = &w
+					plug.meterAt = now
 				}
 				m.mu.Unlock()
 				return nil
@@ -1087,11 +1107,10 @@ func (m *module) testHomeAssistant(ctx context.Context, override *Settings) (boo
 	saved := m.settings()
 	candidate := saved
 	if override != nil {
-		candidate = *override
-		if candidate.HAToken == "" && candidate.KeepHAToken {
-			candidate.HAToken = saved.HAToken
+		candidate = m.applyHostPins(*override)
+		if err := keepHAToken(*override, saved, &candidate); err != nil {
+			return false, normalizeBaseURL(candidate.HAURL), nil, err.Error()
 		}
-		candidate = m.applyHostPins(candidate)
 	}
 	base := normalizeBaseURL(candidate.HAURL)
 	if base == "" {
@@ -1173,14 +1192,21 @@ func (m *module) pollHomeAssistantPlug(ctx context.Context, cfg DeviceConfig) er
 		return fmt.Errorf("invalid Home Assistant state JSON: %w", err)
 	}
 
+	// The sensor is asked on every poll, so a poll without a reading (the
+	// sensor is unavailable, or its request failed) leaves no reading. The
+	// last one must not stand: energy would go on counting from it.
 	var wattsPtr *float64
-	if pEnt := strings.TrimSpace(cfg.HAPowerEntityID); pEnt != "" {
+	pEnt := strings.TrimSpace(cfg.HAPowerEntityID)
+	if pEnt != "" {
 		if _, pRaw, pErr := m.haHTTPRequest(ctx, s, http.MethodGet, "/api/states/"+url.PathEscape(pEnt), nil); pErr == nil {
 			var pSt struct {
-				State string `json:"state"`
+				State      string `json:"state"`
+				Attributes struct {
+					Unit string `json:"unit_of_measurement"`
+				} `json:"attributes"`
 			}
 			if json.Unmarshal(pRaw, &pSt) == nil {
-				if w, parseErr := strconv.ParseFloat(strings.TrimSpace(pSt.State), 64); parseErr == nil {
+				if w, ok := haPowerWatts(pSt.State, pSt.Attributes.Unit); ok {
 					wattsPtr = &w
 				}
 			}
@@ -1206,9 +1232,35 @@ func (m *module) pollHomeAssistantPlug(ctx context.Context, cfg DeviceConfig) er
 	}
 	if wattsPtr != nil {
 		plug.PowerWatts = wattsPtr
+		plug.meterAt = now
+	} else if pEnt != "" {
+		plug.PowerWatts = nil
 	}
 	m.mu.Unlock()
 	return nil
+}
+
+// haPowerWatts reads a Home Assistant power sensor's state in watts. The
+// sensor says its own unit; one without a unit is taken as watts. A state
+// that is no number ("unavailable", "unknown"), and a unit that is no power
+// unit, give no reading.
+func haPowerWatts(state, unit string) (float64, bool) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(state), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	switch strings.TrimSpace(unit) {
+	case "", "W":
+		return v, true
+	case "kW":
+		return v * 1000, true
+	case "MW":
+		return v * 1e6, true
+	case "mW":
+		return v / 1000, true
+	default:
+		return 0, false
+	}
 }
 
 func (m *module) switchHomeAssistantPlugVerified(ctx context.Context, cfg DeviceConfig, wantOn bool) error {

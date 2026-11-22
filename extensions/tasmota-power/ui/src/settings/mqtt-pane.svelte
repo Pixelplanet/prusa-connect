@@ -32,6 +32,7 @@
   import LinkButton from '../link-button.svelte';
   import { portsTabHref } from '../links';
   import { powerFor, type SettingsChanges } from '../power.svelte';
+  import { sameBroker } from '../secret-target';
   import { PANE_BODY } from './pane-body';
 
   let { saved }: { saved: SettingsResponse } = $props();
@@ -128,7 +129,14 @@
     builtin ? !missingCredentials : brokerHost.trim() !== '',
   );
 
+  // A saved password is used only with the broker it was saved for, so
+  // another broker asks for it again.
+  const retype = $derived(
+    saved.settings.has_password && !sameBroker(saved.settings, changes),
+  );
+
   const passwordHint = $derived.by((): string => {
+    if (retype) return t('power.field.secretAgain');
     if (saved.settings.has_password) return t('power.field.secretSaved');
     return builtin ? t('power.field.required') : t('power.field.optional');
   });
