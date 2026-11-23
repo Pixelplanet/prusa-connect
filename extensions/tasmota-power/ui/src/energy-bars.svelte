@@ -9,10 +9,13 @@
   here as in the tables.
 
   The line above the plot reads one period out. Moving the pointer over the
-  plot, or tapping it, picks the period. That is an extra for the eye only:
-  the plot is a picture to a screen reader, and the hidden list under it says
-  every period, which is how the library's own chart does it. All geometry is
-  in SVG attributes.
+  plot, or tapping it, picks the period, and so do the arrow keys, Home and
+  End while the plot has the focus. The plot is a slider over the periods,
+  and the hidden list under it says every period, which is how the library's
+  own chart does it. All geometry is in SVG attributes.
+
+  The bars stand for energy, or for cost when the pane asks for that. The
+  readout and the hidden list say both either way.
 -->
 <script lang="ts">
   import type { EnergyPoint, EnergySpan } from './api';
@@ -23,7 +26,7 @@
     readoutOf,
     repeatedHours,
   } from './energy';
-  import { formatEnergy } from './format';
+  import { formatCostFine, formatEnergy } from './format';
   import { heldHost } from './host';
 
   let {
@@ -31,6 +34,7 @@
     currency,
     priceSet,
     span,
+    measure = 'energy',
     class: className,
   }: {
     points: readonly EnergyPoint[];
@@ -38,6 +42,8 @@
     /** With no price the readout names no cost. */
     priceSet: boolean;
     span: EnergySpan;
+    /** What the height of a bar stands for. */
+    measure?: 'energy' | 'cost';
     class?: string;
   } = $props();
 
@@ -57,12 +63,22 @@
 
   const facts = $derived(points.map((point) => factOf(point)));
 
+  /** What a bar is as high as: the energy of its period, or its cost. */
+  const amountOf = (point: EnergyPoint): number =>
+    measure === 'cost' ? (point.cost ?? 0) : point.energy_wh;
+
+  /** A figure on the scale beside the plot. */
+  const scaleText = (amount: number): string =>
+    measure === 'cost'
+      ? formatCostFine(amount, currency)
+      : formatEnergy(amount);
+
   /** The top of the scale: a round figure at or above the largest period. */
   const top = $derived.by((): number => {
     const largest = Math.max(
       0,
       ...points.map((point, index) =>
-        hasFigure(facts[index] ?? 'none') ? point.energy_wh : 0,
+        hasFigure(facts[index] ?? 'none') ? amountOf(point) : 0,
       ),
     );
     if (largest <= 0) return 0;
@@ -76,9 +92,10 @@
     points.map((point, index) => {
       const fact = facts[index] ?? 'none';
       if (hasFigure(fact) && top > 0) {
+        const amount = amountOf(point);
         const height = Math.max(
-          (point.energy_wh / top) * HEIGHT,
-          point.energy_wh > 0 ? LEAST : 0,
+          (amount / top) * HEIGHT,
+          amount > 0 ? LEAST : 0,
         );
 
         return { key: point.start, index, height, measured: true };
@@ -164,6 +181,25 @@
       Math.max(0, Math.floor(along * points.length)),
     );
   };
+
+  /** Moves the pick with the keys a slider takes. */
+  const step = (event: KeyboardEvent): void => {
+    const last = points.length - 1;
+    if (last < 0 || !(event.currentTarget instanceof HTMLElement)) return;
+    const rtl = getComputedStyle(event.currentTarget).direction === 'rtl';
+    const from = shown >= 0 ? shown : 0;
+    const to = {
+      ArrowLeft: from + (rtl ? 1 : -1),
+      ArrowRight: from + (rtl ? -1 : 1),
+      ArrowDown: from - 1,
+      ArrowUp: from + 1,
+      Home: 0,
+      End: last,
+    }[event.key];
+    if (to === undefined) return;
+    event.preventDefault();
+    picked = Math.min(last, Math.max(0, to));
+  };
 </script>
 
 <div class={['flex flex-col gap-3', className]} data-part="energy-chart">
@@ -175,26 +211,39 @@
     {shownPoint === undefined ? t('power.energy.emptySpan') : say(shownPoint)}
   </p>
   <div
-    role="img"
-    aria-label={t('power.energy.chart.label')}
+    role="group"
+    aria-label={t(
+      measure === 'cost'
+        ? 'power.energy.chart.labelCost'
+        : 'power.energy.chart.label',
+    )}
     class="text-muted-foreground flex w-full text-xs"
   >
     {#if top > 0}
       <div
         class="flex h-40 flex-none flex-col justify-between pe-2 text-end tabular-nums"
       >
-        <span data-part="energy-scale">{formatEnergy(top)}</span>
-        <span>{formatEnergy(top / 2)}</span>
-        <span>{formatEnergy(0)}</span>
+        <span data-part="energy-scale">{scaleText(top)}</span>
+        <span>{scaleText(top / 2)}</span>
+        <span>{scaleText(0)}</span>
       </div>
     {/if}
     <div class="flex min-w-0 flex-1 flex-col gap-1">
       <div
-        class="border-border h-40 touch-pan-y border-b"
+        class="border-border focus-visible:ring-ring h-40 touch-pan-y border-b focus-visible:ring-2 focus-visible:outline-none"
         data-part="energy-plot"
-        role="presentation"
+        role="slider"
+        tabindex="0"
+        aria-label={t('power.energy.chart.pick')}
+        aria-valuemin={0}
+        aria-valuemax={Math.max(points.length - 1, 0)}
+        aria-valuenow={Math.max(shown, 0)}
+        aria-valuetext={shownPoint === undefined
+          ? t('power.energy.emptySpan')
+          : say(shownPoint)}
         onpointermove={pick}
         onpointerdown={pick}
+        onkeydown={step}
       >
         <svg
           aria-hidden="true"

@@ -133,7 +133,8 @@ func usageOf(m *module, id string) *DeviceUsage {
 func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 func nearSlot(a, b slotAcc) bool {
-	return near(a.Wh, b.Wh) && near(a.Obs, b.Obs) && near(a.On, b.On) && near(a.Met, b.Met)
+	return near(a.Wh, b.Wh) && near(a.Obs, b.Obs) && near(a.On, b.On) && near(a.Met, b.Met) &&
+		near(a.Kn, b.Kn) && near(a.Prt, b.Prt)
 }
 
 // recordSlots puts measured energy into the record, spread evenly from at
@@ -228,7 +229,7 @@ func TestEnergyGoesToTheSlotOfTheSample(t *testing.T) {
 	}
 	tick(m, clock, cfg, idlePrinter, time.Minute)
 
-	want := slotAcc{Wh: 2, Obs: 60, On: 60, Met: 60}
+	want := slotAcc{Wh: 2, Obs: 60, On: 60, Met: 60, Kn: 60}
 	if got := pendingSlot(m, energyDay, "p1", 40); !nearSlot(got, want) {
 		t.Fatalf("slot 40 = %+v, want %+v", got, want)
 	}
@@ -241,7 +242,7 @@ func TestAStepIsSplitAcrossSlotsAndMidnight(t *testing.T) {
 	m, clock, cfg := energyModule(t, time.Date(2026, 11, 21, 10, 14, 30, 0, time.UTC))
 	tick(m, clock, cfg, idlePrinter, 0)
 	tick(m, clock, cfg, idlePrinter, time.Minute) // 10:14:30 to 10:15:30
-	half := slotAcc{Wh: 1, Obs: 30, On: 30, Met: 30}
+	half := slotAcc{Wh: 1, Obs: 30, On: 30, Met: 30, Kn: 30}
 	if a, b := pendingSlot(m, energyDay, "p1", 40), pendingSlot(m, energyDay, "p1", 41); !nearSlot(a, half) || !nearSlot(b, half) {
 		t.Fatalf("slots 40 and 41 = %+v and %+v, want %+v each", a, b, half)
 	}
@@ -249,7 +250,7 @@ func TestAStepIsSplitAcrossSlotsAndMidnight(t *testing.T) {
 	clock.set(time.Date(2026, 11, 21, 23, 59, 0, 0, time.UTC))
 	m.updateDeviceUsage("p1", cfg, idlePrinter)     // more than two minutes later: adds nothing
 	tick(m, clock, cfg, idlePrinter, 2*time.Minute) // 23:59 to 00:01
-	minute := slotAcc{Wh: 2, Obs: 60, On: 60, Met: 60}
+	minute := slotAcc{Wh: 2, Obs: 60, On: 60, Met: 60, Kn: 60}
 	if a, b := pendingSlot(m, energyDay, "p1", 95), pendingSlot(m, "2026-11-22", "p1", 0); !nearSlot(a, minute) || !nearSlot(b, minute) {
 		t.Fatalf("the last slot of the day and the first of the next = %+v and %+v, want %+v each", a, b, minute)
 	}
@@ -293,12 +294,12 @@ func TestAPlugThatIsOffRecordsAZero(t *testing.T) {
 	tick(m, clock, cfg, idlePrinter, 0)
 	tick(m, clock, cfg, idlePrinter, time.Minute)
 
-	if got, want := pendingSlot(m, energyDay, "p1", 40), (slotAcc{Obs: 60}); !nearSlot(got, want) {
+	if got, want := pendingSlot(m, energyDay, "p1", 40), (slotAcc{Obs: 60, Kn: 60}); !nearSlot(got, want) {
 		t.Fatalf("slot = %+v, want %+v: observed, not on, no energy", got, want)
 	}
 	mustSave(t, m)
 	rows := readDay(t, m, energyDay).Devices["p1"]
-	if len(rows) != 1 || rows[0] != (slotRow{40, 0, 60, 0, 0, 0}) {
+	if len(rows) != 1 || rows[0] != (slotRow{40, 0, 60, 0, 0, 0, 60, 0}) {
 		t.Fatalf("day file rows = %v, want one row that proves the zero", rows)
 	}
 }
@@ -309,7 +310,7 @@ func TestAPlugWithNoMeterRecordsOnTime(t *testing.T) {
 	tick(m, clock, cfg, idlePrinter, 0)
 	tick(m, clock, cfg, idlePrinter, time.Minute)
 
-	if got, want := pendingSlot(m, energyDay, "p1", 40), (slotAcc{Obs: 60, On: 60}); !nearSlot(got, want) {
+	if got, want := pendingSlot(m, energyDay, "p1", 40), (slotAcc{Obs: 60, On: 60, Kn: 60}); !nearSlot(got, want) {
 		t.Fatalf("slot = %+v, want %+v: on, not metered", got, want)
 	}
 }
@@ -370,13 +371,13 @@ func TestAnOldTasmotaReadingIsNotCounted(t *testing.T) {
 	plugOf(m, cfg).meterAt = energyStart.Add(-5 * time.Minute)
 	tick(m, clock, cfg, idlePrinter, 0)
 	tick(m, clock, cfg, idlePrinter, time.Minute)
-	if got, want := pendingSum(m, "p1"), (slotAcc{Obs: 60, On: 60}); !nearSlot(got, want) {
+	if got, want := pendingSum(m, "p1"), (slotAcc{Obs: 60, On: 60, Kn: 60}); !nearSlot(got, want) {
 		t.Fatalf("with a reading of five minutes ago: %+v, want %+v", got, want)
 	}
 
 	plugOf(m, cfg).meterAt = clock.now()
 	tick(m, clock, cfg, idlePrinter, time.Minute)
-	if got, want := pendingSum(m, "p1"), (slotAcc{Wh: 2, Obs: 120, On: 120, Met: 60}); !nearSlot(got, want) {
+	if got, want := pendingSum(m, "p1"), (slotAcc{Wh: 2, Obs: 120, On: 120, Met: 60, Kn: 120}); !nearSlot(got, want) {
 		t.Fatalf("with a fresh reading: %+v, want %+v", got, want)
 	}
 }
@@ -389,7 +390,7 @@ func TestATasmotaPlugWithNoMeterStaysObserved(t *testing.T) {
 	plugOf(m, cfg).UpdatedAt = &old
 	tick(m, clock, cfg, idlePrinter, 0)
 	tick(m, clock, cfg, idlePrinter, time.Minute)
-	if got, want := pendingSum(m, "p1"), (slotAcc{Obs: 60, On: 60}); !nearSlot(got, want) {
+	if got, want := pendingSum(m, "p1"), (slotAcc{Obs: 60, On: 60, Kn: 60}); !nearSlot(got, want) {
 		t.Fatalf("recorded %+v, want %+v", got, want)
 	}
 }
@@ -407,7 +408,7 @@ func TestAPushPlugUnderASteadyLoadKeepsCounting(t *testing.T) {
 
 	tick(m, clock, cfg, idlePrinter, 0)
 	tick(m, clock, cfg, idlePrinter, time.Minute)
-	if got, want := pendingSum(m, "p1"), (slotAcc{Wh: 2, Obs: 60, On: 60, Met: 60}); !nearSlot(got, want) {
+	if got, want := pendingSum(m, "p1"), (slotAcc{Wh: 2, Obs: 60, On: 60, Met: 60, Kn: 60}); !nearSlot(got, want) {
 		t.Fatalf("recorded %+v, want %+v", got, want)
 	}
 }
@@ -484,7 +485,7 @@ func TestAReadingThatIsNotANumberIsNotCounted(t *testing.T) {
 		if !near(u.Session.EnergyWh, 4) || !near(u.CurrentPrint.EnergyWh, 4) || u.Session.PeakWatts != 120 || u.CurrentPrint.PeakWatts != 120 {
 			t.Fatalf("after a reading of %v: session %+v, print %+v; want 4 Wh and a peak of 120 W in both", bad, u.Session, u.CurrentPrint)
 		}
-		if got, want := pendingSlot(m, energyDay, "p1", 40), (slotAcc{Wh: 4, Obs: 180, On: 180, Met: 120}); !nearSlot(got, want) {
+		if got, want := pendingSlot(m, energyDay, "p1", 40), (slotAcc{Wh: 4, Obs: 180, On: 180, Met: 120, Kn: 180, Prt: 4}); !nearSlot(got, want) {
 			t.Fatalf("after a reading of %v the slot holds %+v, want %+v", bad, got, want)
 		}
 		mustSave(t, m)
@@ -571,7 +572,7 @@ func TestAFailedWriteKeepsThePendingPart(t *testing.T) {
 		}
 	}
 	mustSave(t, m)
-	if rows := readDay(t, m, energyDay).Devices["p1"]; len(rows) != 1 || rows[0] != (slotRow{40, 4, 120, 120, 120, 0}) {
+	if rows := readDay(t, m, energyDay).Devices["p1"]; len(rows) != 1 || rows[0] != (slotRow{40, 4, 120, 120, 120, 0, 120, 0}) {
 		t.Fatalf("day file rows = %v, want 4 Wh over 120 s", rows)
 	}
 	if got := readPrints(t, m, "2026-11").Prints["p1"]; len(got) != 1 {
@@ -696,6 +697,8 @@ func TestLeftoverTemporaryFilesAreRemovedAtTheStart(t *testing.T) {
 		"configs.json.9.tmp":       false,
 		"settings.json.4821.tmp":   false,
 		"energy.json.77.tmp":       false,
+		"autooff.json.5.tmp":       false,
+		"autooff.json":             true,
 		"usage.json.tmp":           false, // the name earlier versions wrote to
 		"usage.json":               true,
 		"configs.json":             true,
@@ -1572,5 +1575,432 @@ func TestPriceZeroIsAPrice(t *testing.T) {
 	}
 	if resp := energySettingsOf(t, m); resp.Price == nil || resp.Price.Price != 0 {
 		t.Fatalf("answer = %+v", resp)
+	}
+}
+
+// --- A printer that goes away during a print ---
+
+// awayPrinter is a printer that dropped off the network during job 7. The
+// server still holds what it last heard.
+var awayPrinter = printerSafety{PrinterState: "PRINTING", ActiveJob: true, JobID: "7", CanTurnOff: true}
+
+// startPrint samples p1 idle once and then printing for a minute, which is
+// 2 Wh in the print.
+func startPrint(m *module, clock *testClock, cfg DeviceConfig) {
+	tick(m, clock, cfg, idlePrinter, 0)
+	tick(m, clock, cfg, printingPrinter, time.Minute)
+}
+
+// onePrintLeft fails the test unless p1 has exactly one closed print and
+// none running, and answers that print.
+func onePrintLeft(t *testing.T, m *module) PrintPowerRecord {
+	t.Helper()
+	u := usageOf(m, "p1")
+	if len(u.PrintHistory) != 1 || (u.CurrentPrint != nil && u.CurrentPrint.Active) {
+		t.Fatalf("history holds %d prints, running %+v; want one closed print", len(u.PrintHistory), u.CurrentPrint)
+	}
+	if p := u.PrintHistory[0]; p.AwaySince != nil || p.Active {
+		t.Fatalf("a closed print is still marked away or running: %+v", p)
+	}
+	if queued := pendingPrints(m); len(queued) != 1 {
+		t.Fatalf("%d prints are queued for the print store, want 1", len(queued))
+	}
+	return u.PrintHistory[0]
+}
+
+func TestAPrintSurvivesAShortAbsence(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	startPrint(m, clock, cfg)
+	started := usageOf(m, "p1").CurrentPrint.StartedAt
+
+	tick(m, clock, cfg, awayPrinter, time.Minute)
+	wentAway := clock.now()
+	for range 2 {
+		tick(m, clock, cfg, awayPrinter, time.Minute)
+	}
+	u := usageOf(m, "p1")
+	if u.CurrentPrint == nil || !u.CurrentPrint.Active || len(u.PrintHistory) != 0 {
+		t.Fatalf("the print did not stay open while the printer was away: %+v, history %d", u.CurrentPrint, len(u.PrintHistory))
+	}
+	if u.CurrentPrint.AwaySince == nil || !u.CurrentPrint.AwaySince.Equal(wentAway) {
+		t.Fatalf("away since %v, want the first tick without the printer %v", u.CurrentPrint.AwaySince, wentAway)
+	}
+
+	tick(m, clock, cfg, printingPrinter, time.Minute)
+	u = usageOf(m, "p1")
+	if u.CurrentPrint == nil || !u.CurrentPrint.Active || len(u.PrintHistory) != 0 || len(pendingPrints(m)) != 0 {
+		t.Fatalf("the print was split: running %+v, history %d", u.CurrentPrint, len(u.PrintHistory))
+	}
+	if p := u.CurrentPrint; p.AwaySince != nil || !p.StartedAt.Equal(started) || !near(p.EnergyWh, 10) || !near(p.MeteredSec, 300) || p.JobID != "7" {
+		t.Fatalf("print = %+v; want the same print with 10 Wh over 300 s and no absence", p)
+	}
+}
+
+func TestAPrintCutWhileAwayIsInterrupted(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	startPrint(m, clock, cfg)
+	tick(m, clock, cfg, awayPrinter, time.Minute)
+	wentAway := clock.now()
+	for range 3 {
+		tick(m, clock, cfg, awayPrinter, time.Minute)
+	}
+
+	// The printer is back with nothing running, as after a power cut.
+	tick(m, clock, cfg, idlePrinter, time.Minute)
+	p := onePrintLeft(t, m)
+	if p.Outcome != "interrupted" || p.EndedAt == nil || !p.EndedAt.Equal(wentAway) || !p.EndEstimated {
+		t.Fatalf("print = %+v; want interrupted, ended when the printer went away (%v), estimated", p, wentAway)
+	}
+	if p.DurationSec != 60 {
+		t.Fatalf("the print lasted %d s, want 60", p.DurationSec)
+	}
+
+	// The next print is a record of its own.
+	next := printingPrinter
+	next.JobID = "8"
+	tick(m, clock, cfg, next, time.Minute)
+	if u := usageOf(m, "p1"); u.CurrentPrint == nil || u.CurrentPrint.JobID != "8" || len(u.PrintHistory) != 1 {
+		t.Fatalf("after the cut print: running %+v, history %d", u.CurrentPrint, len(u.PrintHistory))
+	}
+}
+
+func TestAPrintThatFinishedWhileAwayKeepsItsOutcome(t *testing.T) {
+	for name, tc := range map[string]struct {
+		back printerSafety
+		want string
+	}{
+		"the server recorded it as finished": {printerSafety{Connected: true, PrinterState: "IDLE", CanTurnOff: true, LastJobID: "7", LastJobOutcome: "finished"}, "finished"},
+		"the server recorded it as failed":   {printerSafety{Connected: true, PrinterState: "IDLE", CanTurnOff: true, LastJobID: "7", LastJobOutcome: "FAILED"}, "failed"},
+		"the server recorded no outcome":     {printerSafety{Connected: true, PrinterState: "FINISHED", CanTurnOff: true, LastJobID: "7", LastJobOutcome: "unknown"}, "interrupted"},
+		"the printer says finished":          {printerSafety{Connected: true, PrinterState: "FINISHED", CanTurnOff: true}, "finished"},
+		"the printer says stopped":           {printerSafety{Connected: true, PrinterState: "STOPPED", CanTurnOff: true}, "cancelled"},
+		"the printer says error":             {printerSafety{Connected: true, PrinterState: "ERROR", CanTurnOff: true}, "failed"},
+		"nothing says how it ended":          {printerSafety{Connected: true, PrinterState: "IDLE", CanTurnOff: true, LastJobID: "6", LastJobOutcome: "finished"}, "interrupted"},
+		"another print runs":                 {printerSafety{Connected: true, PrinterState: "PRINTING", ActiveJob: true, JobID: "8"}, "interrupted"},
+	} {
+		m, clock, cfg := energyModule(t, energyStart)
+		startPrint(m, clock, cfg)
+		tick(m, clock, cfg, awayPrinter, time.Minute)
+		wentAway := clock.now()
+		tick(m, clock, cfg, tc.back, time.Minute)
+
+		u := usageOf(m, "p1")
+		if len(u.PrintHistory) != 1 {
+			t.Fatalf("%s: history holds %d prints, want 1", name, len(u.PrintHistory))
+		}
+		if p := u.PrintHistory[0]; p.Outcome != tc.want || !p.EndedAt.Equal(wentAway) || !p.EndEstimated {
+			t.Fatalf("%s: print = %+v; want outcome %q, ended %v, estimated", name, p, tc.want, wentAway)
+		}
+		if running := u.CurrentPrint != nil && u.CurrentPrint.Active; running != (tc.back.JobID == "8") {
+			t.Fatalf("%s: a print is running: %v", name, running)
+		}
+	}
+}
+
+// The server's record of the end counts when the print ended while the
+// printer was away.
+func TestAPrintThatFinishedWhileAwayEndsWhenTheServerSaysSo(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	startPrint(m, clock, cfg)
+	tick(m, clock, cfg, awayPrinter, time.Minute)
+	ended := clock.now().Add(20 * time.Second)
+	back := printerSafety{Connected: true, PrinterState: "IDLE", CanTurnOff: true, LastJobID: "7", LastJobOutcome: "finished", LastJobEnded: &ended}
+	tick(m, clock, cfg, back, time.Minute)
+
+	if p := onePrintLeft(t, m); p.Outcome != "finished" || !p.EndedAt.Equal(ended) || p.EndEstimated {
+		t.Fatalf("print = %+v; want finished at %v, not estimated", p, ended)
+	}
+}
+
+func TestAPlugTurnedOffWhileThePrinterIsAwayEndsThePrint(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	startPrint(m, clock, cfg)
+	tick(m, clock, cfg, awayPrinter, time.Minute)
+	wentAway := clock.now()
+
+	plugOf(m, cfg).Power = "OFF"
+	tick(m, clock, cfg, awayPrinter, time.Minute)
+	if p := onePrintLeft(t, m); p.Outcome != "interrupted" || !p.EndedAt.Equal(wentAway) || !p.EndEstimated {
+		t.Fatalf("print = %+v; want interrupted when the printer went away (%v)", p, wentAway)
+	}
+
+	// Printer and power gone on one tick: the print ends then.
+	m, clock, cfg = energyModule(t, energyStart)
+	startPrint(m, clock, cfg)
+	plugOf(m, cfg).Power = "OFF"
+	tick(m, clock, cfg, awayPrinter, time.Minute)
+	if p := onePrintLeft(t, m); p.Outcome != "interrupted" || !p.EndedAt.Equal(clock.now()) {
+		t.Fatalf("print = %+v; want interrupted now (%v)", p, clock.now())
+	}
+}
+
+func TestALongAbsenceStopsCountingButKeepsThePrint(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	startPrint(m, clock, cfg) // 2 Wh
+
+	// The first tick without the printer and the fifteen minutes after it
+	// count: sixteen ticks of 2 Wh. The four after that add nothing.
+	for range 20 {
+		tick(m, clock, cfg, awayPrinter, time.Minute)
+	}
+	u := usageOf(m, "p1")
+	if u.CurrentPrint == nil || !u.CurrentPrint.Active || len(u.PrintHistory) != 0 {
+		t.Fatalf("the print did not stay open: %+v, history %d", u.CurrentPrint, len(u.PrintHistory))
+	}
+	if !near(u.CurrentPrint.EnergyWh, 34) || !near(u.CurrentPrint.MeteredSec, 17*60) {
+		t.Fatalf("the print holds %v Wh over %v s, want 34 Wh over 1020 s", u.CurrentPrint.EnergyWh, u.CurrentPrint.MeteredSec)
+	}
+
+	tick(m, clock, cfg, printingPrinter, time.Minute)
+	u = usageOf(m, "p1")
+	if u.CurrentPrint == nil || !u.CurrentPrint.Active || u.CurrentPrint.AwaySince != nil || len(u.PrintHistory) != 0 {
+		t.Fatalf("the print did not go on: %+v, history %d", u.CurrentPrint, len(u.PrintHistory))
+	}
+	if !near(u.CurrentPrint.EnergyWh, 36) {
+		t.Fatalf("the print holds %v Wh after the printer came back, want 36", u.CurrentPrint.EnergyWh)
+	}
+	// The slots hold all the plug used, and as print share what the print got.
+	if sum := pendingSum(m, "p1"); !near(sum.Wh, 44) || !near(sum.Prt, 36) || !near(sum.Kn, sum.Obs) {
+		t.Fatalf("slots = %+v; want 44 Wh, 36 Wh of it in the print", sum)
+	}
+}
+
+func TestAnAbsenceOfADayClosesThePrint(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	startPrint(m, clock, cfg)
+	tick(m, clock, cfg, awayPrinter, time.Minute)
+	wentAway := clock.now()
+
+	tick(m, clock, cfg, awayPrinter, 23*time.Hour)
+	if u := usageOf(m, "p1"); u.CurrentPrint == nil || !u.CurrentPrint.Active {
+		t.Fatalf("the print was closed before a day was over: %+v", u.CurrentPrint)
+	}
+	tick(m, clock, cfg, awayPrinter, 2*time.Hour)
+	if p := onePrintLeft(t, m); p.Outcome != "interrupted" || !p.EndedAt.Equal(wentAway) || !p.EndEstimated {
+		t.Fatalf("print = %+v; want interrupted when the printer went away (%v)", p, wentAway)
+	}
+	// No record is started for a printer that is away.
+	tick(m, clock, cfg, awayPrinter, time.Minute)
+	if u := usageOf(m, "p1"); len(u.PrintHistory) != 1 || u.CurrentPrint.Active {
+		t.Fatalf("a print was started for a printer that is away: %+v", u.CurrentPrint)
+	}
+}
+
+func TestAnOpenRowAfterReturnWaitsForTheHost(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	startPrint(m, clock, cfg)
+	tick(m, clock, cfg, awayPrinter, time.Minute) // 4 Wh
+
+	// Back on the network, but it has not said yet what it does. The server
+	// still holds the print open.
+	undecided := printerSafety{Connected: true, PrinterState: "IDLE", ActiveJob: true, JobID: "7"}
+	for range 3 {
+		tick(m, clock, cfg, undecided, time.Minute)
+	}
+	u := usageOf(m, "p1")
+	if u.CurrentPrint == nil || !u.CurrentPrint.Active || u.CurrentPrint.AwaySince == nil || len(u.PrintHistory) != 0 {
+		t.Fatalf("the print did not wait: %+v, history %d", u.CurrentPrint, len(u.PrintHistory))
+	}
+	if !near(u.CurrentPrint.EnergyWh, 4) {
+		t.Fatalf("the wait added energy: %v Wh, want 4", u.CurrentPrint.EnergyWh)
+	}
+
+	tick(m, clock, cfg, printingPrinter, time.Minute)
+	u = usageOf(m, "p1")
+	if u.CurrentPrint == nil || !u.CurrentPrint.Active || u.CurrentPrint.AwaySince != nil || len(u.PrintHistory) != 0 || !near(u.CurrentPrint.EnergyWh, 6) {
+		t.Fatalf("the print did not go on: %+v, history %d", u.CurrentPrint, len(u.PrintHistory))
+	}
+
+	// The same wait, and then the server closes the print.
+	m, clock, cfg = energyModule(t, energyStart)
+	startPrint(m, clock, cfg)
+	tick(m, clock, cfg, awayPrinter, time.Minute)
+	tick(m, clock, cfg, undecided, time.Minute)
+	tick(m, clock, cfg, printerSafety{Connected: true, PrinterState: "IDLE", CanTurnOff: true, LastJobID: "7", LastJobOutcome: "cancelled"}, time.Minute)
+	if p := onePrintLeft(t, m); p.Outcome != "cancelled" {
+		t.Fatalf("print = %+v; want cancelled", p)
+	}
+}
+
+func TestARestartMidPrintKeepsOneRecord(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	startPrint(m, clock, cfg)
+	started := usageOf(m, "p1").CurrentPrint.StartedAt
+	m.saveOnExit()
+
+	// Five minutes later the extension runs again. The printer has not
+	// signed in to the server yet on the first tick.
+	restarted, clock2 := clockedModule(clock.now().Add(5 * time.Minute))
+	restarted.configureData(m.dataDir)
+	cfg = seedPlug(restarted, cfg, "ON", 120)
+	tick(restarted, clock2, cfg, awayPrinter, 0)
+	if err := restarted.saveAllUsage(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(m.dataDir, usageFileName))
+	if err != nil || !strings.Contains(string(raw), `"away_since"`) {
+		t.Fatalf("usage.json does not say the printer is away (%v): %s", err, raw)
+	}
+	tick(restarted, clock2, cfg, printingPrinter, 5*time.Second)
+	tick(restarted, clock2, cfg, printingPrinter, 5*time.Second)
+
+	u := usageOf(restarted, "p1")
+	if len(u.PrintHistory) != 0 || len(pendingPrints(restarted)) != 0 {
+		t.Fatalf("the restart closed the print: history %+v", u.PrintHistory)
+	}
+	if p := u.CurrentPrint; p == nil || !p.Active || !p.StartedAt.Equal(started) || p.AwaySince != nil || p.JobID != "7" {
+		t.Fatalf("print after the restart = %+v; want the print that began at %v", p, started)
+	}
+	if exists(printsPath(restarted.energyDir(), "2026-11")) {
+		t.Fatal("a print was written to the print store")
+	}
+}
+
+// --- The print share of a slot ---
+
+// cachedSlotOf reads one slot the way a report does: from the day file,
+// through the cache.
+func cachedSlotOf(t *testing.T, m *module, day, id string, slot int) slotAcc {
+	t.Helper()
+	dir := m.energyDir()
+	m.energy.io.Lock()
+	defer m.energy.io.Unlock()
+	devices, err := m.energy.dayLocked(dir, day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range devices[id] {
+		if int(c.Slot) == slot {
+			return c.acc()
+		}
+	}
+	t.Fatalf("day %s holds no slot %d of %s", day, slot, id)
+	return slotAcc{}
+}
+
+func TestPrintEnergyGoesToTheSlot(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	tick(m, clock, cfg, idlePrinter, 0)
+	tick(m, clock, cfg, idlePrinter, time.Minute)
+	if got, want := pendingSlot(m, energyDay, "p1", 40), (slotAcc{Wh: 2, Obs: 60, On: 60, Met: 60, Kn: 60}); !nearSlot(got, want) {
+		t.Fatalf("an idle minute = %+v, want %+v", got, want)
+	}
+	tick(m, clock, cfg, printingPrinter, time.Minute)
+	if got, want := pendingSlot(m, energyDay, "p1", 40), (slotAcc{Wh: 4, Obs: 120, On: 120, Met: 120, Kn: 120, Prt: 2}); !nearSlot(got, want) {
+		t.Fatalf("an idle and a printing minute = %+v, want %+v", got, want)
+	}
+}
+
+func TestThePrintShareOfTheSlotsEqualsThePrintRecord(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	tick(m, clock, cfg, idlePrinter, 0)
+	for range 5 {
+		tick(m, clock, cfg, idlePrinter, time.Minute)
+	}
+	for range 25 { // over two slot edges
+		tick(m, clock, cfg, printingPrinter, time.Minute)
+	}
+	for range 5 {
+		tick(m, clock, cfg, idlePrinter, time.Minute)
+	}
+	p := onePrintLeft(t, m)
+	sum := pendingSum(m, "p1")
+	if !near(p.EnergyWh, 50) || !near(sum.Prt, p.EnergyWh) || !near(sum.Wh, 70) || !near(sum.Kn, sum.Obs) {
+		t.Fatalf("the print holds %v Wh, the slots %+v; want 50 Wh in both and 70 Wh in all", p.EnergyWh, sum)
+	}
+}
+
+func TestADayFileKeepsThePrintShare(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	tick(m, clock, cfg, idlePrinter, 0)
+	tick(m, clock, cfg, idlePrinter, time.Minute)
+	tick(m, clock, cfg, printingPrinter, time.Minute)
+	mustSave(t, m)
+	if rows := readDay(t, m, energyDay).Devices["p1"]; len(rows) != 1 || rows[0] != (slotRow{40, 4, 120, 120, 120, 0, 120, 2}) {
+		t.Fatalf("day file rows = %v, want the split time and 2 Wh of print", rows)
+	}
+
+	restarted, _ := clockedModule(clock.now())
+	restarted.configureData(m.dataDir)
+	want := slotAcc{Wh: 4, Obs: 120, On: 120, Met: 120, Kn: 120, Prt: 2}
+	if got := cachedSlotOf(t, restarted, energyDay, "p1", 40); !nearSlot(got, want) || !got.splitExact() {
+		t.Fatalf("after a restart the slot reads %+v, want %+v", got, want)
+	}
+}
+
+// A file of a build that did not keep the print share has six values a row.
+const oldDayFile = `{"v":1,"day":"2026-11-21","devices":{"p1":[[40,4,120,120,120,0]]}}`
+
+func TestAnOldRowHasNoPrintShare(t *testing.T) {
+	m, _, _ := energyModule(t, energyStart)
+	writeEnergyFile(t, dayPath(m.energyDir(), energyDay), oldDayFile)
+
+	if rows := readDay(t, m, energyDay).Devices["p1"]; len(rows) != 1 || rows[0] != (slotRow{40, 4, 120, 120, 120, 0, 0, 0}) {
+		t.Fatalf("rows = %v, want the six values and no split", rows)
+	}
+	got := cachedSlotOf(t, m, energyDay, "p1", 40)
+	if want := (slotAcc{Wh: 4, Obs: 120, On: 120, Met: 120}); !nearSlot(got, want) || got.splitExact() {
+		t.Fatalf("the old row reads %+v (exact %v); want %+v, not recorded", got, got.splitExact(), want)
+	}
+}
+
+// The first or last second of an older build's recording is as old as the
+// rest of it.
+func TestAShortOldRowHasNoPrintShare(t *testing.T) {
+	m, _, _ := energyModule(t, energyStart)
+	writeEnergyFile(t, dayPath(m.energyDir(), energyDay), `{"v":1,"day":"2026-11-21","devices":{"p1":[[40,0.02,1,1,1,0]]}}`)
+
+	if got := cachedSlotOf(t, m, energyDay, "p1", 40); got.splitExact() {
+		t.Fatalf("an old row of one second counts as exact: %+v", got)
+	}
+	if !(slotAcc{Wh: 0.02, Obs: 0.5, On: 0.5, Met: 0.5, Kn: 0.5}).splitExact() {
+		t.Fatal("a short row of this build is not exact")
+	}
+}
+
+func TestARowBegunByAnOlderBuildIsNotExact(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	writeEnergyFile(t, dayPath(m.energyDir(), energyDay), oldDayFile)
+	tick(m, clock, cfg, printingPrinter, 0)
+	tick(m, clock, cfg, printingPrinter, time.Minute) // slot 40 again
+	clock.set(time.Date(2026, 11, 21, 10, 16, 0, 0, time.UTC))
+	m.updateDeviceUsage("p1", cfg, printingPrinter) // more than two minutes later: adds nothing
+	tick(m, clock, cfg, printingPrinter, time.Minute)
+	mustSave(t, m)
+
+	rows := readDay(t, m, energyDay).Devices["p1"]
+	if len(rows) != 2 || rows[0] != (slotRow{40, 6, 180, 180, 180, 0, 60, 2}) {
+		t.Fatalf("rows = %v, want slot 40 with a split for 60 of 180 s", rows)
+	}
+	if got := cachedSlotOf(t, m, energyDay, "p1", 40); got.splitExact() {
+		t.Fatalf("a slot an older build began counts as exact: %+v", got)
+	}
+	if got := cachedSlotOf(t, m, energyDay, "p1", 41); !got.splitExact() || !near(got.Wh, 2) || !near(got.Prt, 2) {
+		t.Fatalf("a slot of this build is not exact: %+v", got)
+	}
+}
+
+func TestAnOlderBuildReadsTheNewRows(t *testing.T) {
+	m, clock, cfg := energyModule(t, energyStart)
+	tick(m, clock, cfg, idlePrinter, 0)
+	tick(m, clock, cfg, idlePrinter, time.Minute)
+	tick(m, clock, cfg, printingPrinter, time.Minute)
+	mustSave(t, m)
+
+	raw, err := os.ReadFile(dayPath(m.energyDir(), energyDay))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The day file as the build before read it.
+	var old struct {
+		V       int                     `json:"v"`
+		Day     string                  `json:"day"`
+		Devices map[string][][6]float64 `json:"devices"`
+	}
+	if err = json.Unmarshal(raw, &old); err != nil {
+		t.Fatalf("the older build cannot read the file: %v: %s", err, raw)
+	}
+	if rows := old.Devices["p1"]; old.V != 1 || old.Day != energyDay || len(rows) != 1 || rows[0] != [6]float64{40, 4, 120, 120, 120, 0} {
+		t.Fatalf("the older build reads v %d, day %q, rows %v", old.V, old.Day, old.Devices["p1"])
 	}
 }

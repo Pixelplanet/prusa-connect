@@ -38,6 +38,9 @@ type energyQuery struct {
 	// with the same now, so a part that is asked for later lists the same
 	// rows as the first.
 	snapshot bool
+	// totalsOnly reads the slots of the span alone: not the span before, no
+	// print, and no estimate of the print share from the print records.
+	totalsOnly bool
 }
 
 // exportAsOfWindow is how old the as_of of an export may be. A download asks
@@ -53,6 +56,16 @@ type energyFigures struct {
 	ObservedSec int      `json:"observed_sec"`
 	OnSec       int      `json:"on_sec"`
 	MeteredSec  int      `json:"metered_sec"`
+	// The energy split by whether a print ran. PrintWh went into a print,
+	// IdleWh was used with the plug on and no print, and SplitUnknownWh is
+	// what the record cannot tell. The three add up to EnergyWh.
+	PrintWh        float64  `json:"print_wh"`
+	IdleWh         float64  `json:"idle_wh"`
+	IdleCost       *float64 `json:"idle_cost"` // null with no price
+	SplitUnknownWh float64  `json:"split_unknown_wh"`
+	// SplitEstimated says a part of the split was worked out from the print
+	// records, for slots an earlier build recorded.
+	SplitEstimated bool `json:"split_estimated,omitempty"`
 }
 
 type energyPoint struct {
@@ -117,10 +130,46 @@ type energyReport struct {
 	PrintsWh      float64         `json:"prints_wh"` // over all prints of the span
 	PrintsCost    *float64        `json:"prints_cost"`
 	PrintsDropped int             `json:"prints_dropped"`
+	Files         []energyFile    `json:"files"` // the prints grouped by file name, most energy first, at most 200
+	FilesTotal    int             `json:"files_total"`
+}
+
+// energyFile is the prints of one G-code file name, on every printer.
+type energyFile struct {
+	FileName    string   `json:"file_name"`    // "" when the name is not known
+	Prints      int      `json:"prints"`       // all prints of the name
+	NotFinished int      `json:"not_finished"` // failed, cancelled or interrupted
+	Measured    int      `json:"measured"`     // prints with a reading
+	EnergyWh    float64  `json:"energy_wh"`    // over the measured prints
+	Cost        *float64 `json:"cost"`         // over the measured prints, null with no price
+	AvgWh       *float64 `json:"avg_wh"`       // mean of the measured prints that finished, null with none
+	AvgCost     *float64 `json:"avg_cost"`
+}
+
+type energySummaryPrinter struct {
+	DeviceID  string        `json:"device_id"`
+	Today     energyFigures `json:"today"`
+	ThisMonth energyFigures `json:"this_month"`
+}
+
+// energySummary is the answer of GET /energy/summary: the current site day
+// and month, and the price that counts now.
+type energySummary struct {
+	Day          string                 `json:"day"`   // the current site day
+	Month        string                 `json:"month"` // "2026-11"
+	Currency     string                 `json:"currency"`
+	PriceSet     bool                   `json:"price_set"`
+	PriceNow     *float64               `json:"price_now"` // per kWh in the current quarter hour, null with no price
+	NightNow     bool                   `json:"night_now"`
+	PriceChanged bool                   `json:"price_changed"` // more than one tariff touches the month
+	Recording    bool                   `json:"recording"`
+	Today        energyFigures          `json:"today"`
+	ThisMonth    energyFigures          `json:"this_month"`
+	Printers     []energySummaryPrinter `json:"printers"` // visible printers with a record this month, by id, at most 500
 }
 
 type energyExport struct {
-	FileName   string `json:"file_name"`   // power-energy-month-2026-11-01.csv, power-prints-...
+	FileName   string `json:"file_name"`   // power-energy-month-2026-11-01.csv, power-prints-..., power-files-...
 	CSV        string `json:"csv"`         // offset 0 starts with the header row
 	NextOffset int    `json:"next_offset"` // 0: this was the last part
 	AsOf       int64  `json:"as_of"`       // the moment the rows are read for, to send back with every later part
@@ -259,9 +308,67 @@ func (b priceBook) touching(from, to int64) []Tariff {
 	return out
 }
 
+// flat answers the one price that counts from from to to, when there is
+// one: a single tariff with no night price. Such a time needs no look at
+// the record to be priced.
+func (b priceBook) flat(from, to time.Time) (float64, bool) {
+	first := from.UTC().Truncate(slotLength).Unix()
+	list := b.touching(first, to.Unix()+1)
+	if len(list) != 1 || list[0].Night || list[0].From > first {
+		return 0, false
+	}
+	return list[0].Price, true
+}
+
+// meanPrice is the price per kWh of what one printer used between started
+// and ended, and the share of it that fell into night hours. A slot weighs
+// its energy times the share of it the time overlaps; with no energy
+// recorded in that time, the overlap in seconds. ok is false when nothing
+// weighs at all.
+func (b priceBook) meanPrice(r *energyReader, id string, started, ended time.Time) (price, nightShare float64, ok bool) {
+	lo, hi := float64(started.UnixNano())/1e9, float64(ended.UnixNano())/1e9
+	var byEnergy, byTime struct{ weight, price, night float64 }
+	for slot := started.UTC().Truncate(slotLength).Unix(); float64(slot) <= hi; slot += slotSec {
+		overlap := math.Min(hi, float64(slot+slotSec)) - math.Max(lo, float64(slot))
+		if hi == lo {
+			overlap = 1
+		}
+		if overlap <= 0 {
+			continue
+		}
+		slotPrice, night, _ := b.priceAt(slot)
+		share := 0.0
+		if night {
+			share = 1
+		}
+		energy := r.whAt(id, slot) * overlap / slotSec
+		byEnergy.weight += energy
+		byEnergy.price += energy * slotPrice
+		byEnergy.night += energy * share
+		byTime.weight += overlap
+		byTime.price += overlap * slotPrice
+		byTime.night += overlap * share
+	}
+	by := byEnergy
+	if by.weight <= 0 {
+		by = byTime
+	}
+	if by.weight <= 0 {
+		return 0, 0, false
+	}
+	return by.price / by.weight, by.night / by.weight, true
+}
+
 // --- Reading ---
 
-type figuresAcc struct{ wh, nightWh, cost, obs, on, met float64 }
+// figuresAcc sums slots. prt is the energy that went into prints, unknown
+// the energy the record cannot split, idleCost the cost of the rest, and
+// est says a part of prt was worked out from the print records.
+type figuresAcc struct {
+	wh, nightWh, cost, obs, on, met float64
+	prt, idleCost, unknown          float64
+	est                             bool
+}
 
 func (a *figuresAcc) add(b figuresAcc) {
 	a.wh += b.wh
@@ -270,6 +377,10 @@ func (a *figuresAcc) add(b figuresAcc) {
 	a.obs += b.obs
 	a.on += b.on
 	a.met += b.met
+	a.prt += b.prt
+	a.idleCost += b.idleCost
+	a.unknown += b.unknown
+	a.est = a.est || b.est
 }
 
 // energyReader reads slots and prints while io is held: days from the cache
@@ -279,6 +390,7 @@ type energyReader struct {
 	dir     string // the energy directory, "" with no data directory
 	pending map[string]map[string]*[slotsPerDay]slotAcc
 	queued  []pendingPrint
+	running map[string]time.Time                        // printer -> start of the print that runs now
 	wh      map[string]map[string]*[slotsPerDay]float64 // day -> printer -> energy of each slot
 }
 
@@ -429,7 +541,16 @@ type energyData struct {
 }
 
 func round3(v float64) float64 { return math.Round(v*1e3) / 1e3 }
-func round4(v float64) float64 { return math.Round(v*1e4) / 1e4 }
+
+// roundCost rounds an amount to 4 decimals. An amount above zero never
+// becomes zero: it reads as the smallest amount there is.
+func roundCost(v float64) float64 {
+	r := math.Round(v*1e4) / 1e4
+	if v > 0 && r <= 0 {
+		return 0.0001
+	}
+	return r
+}
 
 // clip keeps a text of unknown origin to a length a table can hold.
 func clip(s string) string {
@@ -448,9 +569,15 @@ func (d *energyData) figures(a figuresAcc) energyFigures {
 		OnSec:       int(math.Round(a.on)),
 		MeteredSec:  int(math.Round(a.met)),
 	}
+	// The three parts are rounded so that they add up to the energy: the
+	// idle part is what is left.
+	f.PrintWh = math.Max(0, math.Min(round3(a.prt), f.EnergyWh))
+	f.SplitUnknownWh = math.Max(0, math.Min(round3(a.unknown), round3(f.EnergyWh-f.PrintWh)))
+	f.IdleWh = math.Max(0, round3(f.EnergyWh-f.PrintWh-f.SplitUnknownWh))
+	f.SplitEstimated = a.est
 	if d.priced {
-		cost := round4(a.cost)
-		f.Cost = &cost
+		cost, idle := roundCost(a.cost), roundCost(math.Max(0, a.idleCost))
+		f.Cost, f.IdleCost = &cost, &idle
 	}
 	return f
 }
@@ -458,6 +585,67 @@ func (d *energyData) figures(a figuresAcc) energyFigures {
 // shown says whether a printer's figures count for the device asked for.
 func (d *energyData) shown(id string) bool {
 	return d.device == "" || d.device == id
+}
+
+// energyReaderLocked makes a reader with a copy of what memory holds and the
+// disk does not yet. The caller holds io.
+func (m *module) energyReaderLocked() *energyReader {
+	s := &m.energy
+	reader := &energyReader{store: s, running: make(map[string]time.Time)}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.dataDir != "" {
+		reader.dir = filepath.Join(m.dataDir, energyDirName)
+	}
+	reader.pending = make(map[string]map[string]*[slotsPerDay]slotAcc, len(s.pending))
+	for day, devices := range s.pending {
+		copied := make(map[string]*[slotsPerDay]slotAcc, len(devices))
+		for id, slots := range devices {
+			cp := *slots
+			copied[id] = &cp
+		}
+		reader.pending[day] = copied
+	}
+	reader.queued = append([]pendingPrint(nil), s.pendingPrints...)
+	for id, u := range m.usage {
+		if u != nil && u.CurrentPrint != nil && u.CurrentPrint.Active {
+			reader.running[id] = u.CurrentPrint.StartedAt
+		}
+	}
+	return reader
+}
+
+// busySpans are the times each printer printed, merged and ascending.
+type busySpans map[string][][2]float64
+
+func (b busySpans) add(id string, from, to time.Time) {
+	if to.After(from) {
+		b[id] = append(b[id], [2]float64{float64(from.UnixNano()) / 1e9, float64(to.UnixNano()) / 1e9})
+	}
+}
+
+func (b busySpans) merge() {
+	for id, list := range b {
+		sort.Slice(list, func(i, j int) bool { return list[i][0] < list[j][0] })
+		out := list[:0]
+		for _, span := range list {
+			if n := len(out); n > 0 && span[0] <= out[n-1][1] {
+				out[n-1][1] = math.Max(out[n-1][1], span[1])
+				continue
+			}
+			out = append(out, span)
+		}
+		b[id] = out
+	}
+}
+
+// overlap is how many seconds of [from, to) the printer printed.
+func (b busySpans) overlap(id string, from, to float64) (sec float64) {
+	list := b[id]
+	for i := sort.Search(len(list), func(i int) bool { return list[i][1] > from }); i < len(list) && list[i][0] < to; i++ {
+		sec += math.Min(to, list[i][1]) - math.Max(from, list[i][0])
+	}
+	return sec
 }
 
 // collectEnergy reads everything a report of q needs. io is held for the
@@ -513,22 +701,7 @@ func (m *module) collectEnergy(q energyQuery) (*energyData, error) {
 	s.io.Lock()
 	defer s.io.Unlock()
 
-	reader := &energyReader{store: s}
-	m.mu.RLock()
-	if m.dataDir != "" {
-		reader.dir = filepath.Join(m.dataDir, energyDirName)
-	}
-	reader.pending = make(map[string]map[string]*[slotsPerDay]slotAcc, len(s.pending))
-	for day, devices := range s.pending {
-		copied := make(map[string]*[slotsPerDay]slotAcc, len(devices))
-		for id, slots := range devices {
-			cp := *slots
-			copied[id] = &cp
-		}
-		reader.pending[day] = copied
-	}
-	reader.queued = append([]pendingPrint(nil), s.pendingPrints...)
-	m.mu.RUnlock()
+	reader := m.energyReaderLocked()
 	d.recording = reader.dir != ""
 
 	// The oldest day there is a record of: the oldest file, or what is still
@@ -569,6 +742,9 @@ func (m *module) collectEnergy(q energyQuery) (*energyData, error) {
 	// and none before the oldest record. at may name any day back to the
 	// year 0, and every day that is read is a look at the disk.
 	readFrom, readTo := prevFrom, d.to
+	if q.totalsOnly {
+		readFrom = d.from
+	}
 	if readFrom.Before(cut) {
 		readFrom = cut
 	}
@@ -577,6 +753,54 @@ func (m *module) collectEnergy(q energyQuery) (*energyData, error) {
 	}
 	if after := q.now.Add(time.Second); q.snapshot && after.Before(readTo) {
 		readTo = after
+	}
+
+	// The same for the prints: no month before the keep time is read.
+	printsFrom := d.from
+	if printsFrom.Before(cut) {
+		printsFrom = cut
+	}
+	var prints []pendingPrint
+	var dropped map[string]int
+	if !q.totalsOnly && printsFrom.Before(d.to) {
+		prints, dropped = reader.printsIn(printsFrom, d.to)
+	}
+
+	// When each printer printed, for the slots that do not say it themselves.
+	// It is made on first need: the prints that ended in the span, the ones
+	// that ended after it, and the ones that run now. A printer whose months
+	// dropped prints has no full list, so its slots are not split this way.
+	var busy busySpans
+	lost := make(map[string]bool)
+	busyOf := func() busySpans {
+		if busy != nil {
+			return busy
+		}
+		busy = make(busySpans)
+		for id, n := range dropped {
+			lost[id] = lost[id] || n > 0
+		}
+		for _, p := range prints {
+			busy.add(p.DeviceID, p.Record.StartedAt, *p.Record.EndedAt)
+		}
+		end := d.to.Add(31 * dayLength)
+		if after := q.now.Add(time.Second); after.Before(end) {
+			end = after
+		}
+		if d.to.Before(end) {
+			later, laterDropped := reader.printsIn(d.to, end)
+			for _, p := range later {
+				busy.add(p.DeviceID, p.Record.StartedAt, *p.Record.EndedAt)
+			}
+			for id, n := range laterDropped {
+				lost[id] = lost[id] || n > 0
+			}
+		}
+		for id, started := range reader.running {
+			busy.add(id, started, q.now)
+		}
+		busy.merge()
+		return busy
 	}
 
 	fromUnix, cutUnix := d.from.Unix(), cut.Unix()
@@ -592,11 +816,33 @@ func (m *module) collectEnergy(q energyQuery) (*energyData, error) {
 			return
 		}
 		add := figuresAcc{wh: a.Wh, obs: a.Obs, on: a.On, met: a.Met}
-		if price, night, ok := d.book.priceAt(start); ok {
+		price, night, priced := d.book.priceAt(start)
+		if priced {
 			add.cost = a.Wh / 1000 * price
 			if night {
 				add.nightWh = a.Wh
 			}
+		}
+		// The print share: what the slot says itself, else what the print
+		// records say, and never idle where neither is known.
+		switch {
+		case a.Wh <= 0:
+		case a.splitExact():
+			add.prt = math.Min(a.Prt, a.Wh)
+		case start < fromUnix || q.totalsOnly:
+			add.unknown = a.Wh
+		default:
+			if spans := busyOf(); lost[id] {
+				add.unknown = a.Wh
+			} else {
+				if a.On > 0 {
+					add.prt = a.Wh * math.Min(1, spans.overlap(id, float64(start), float64(start+slotSec))/a.On)
+				}
+				add.est = true
+			}
+		}
+		if idle := a.Wh - add.prt - add.unknown; idle > 0 && priced {
+			add.idleCost = idle / 1000 * price
 		}
 		if start < fromUnix {
 			if d.shown(id) {
@@ -620,16 +866,6 @@ func (m *module) collectEnergy(q energyQuery) (*energyData, error) {
 	}
 	d.removed = len(removed)
 
-	// The same for the prints: no month before the keep time is read.
-	printsFrom := d.from
-	if printsFrom.Before(cut) {
-		printsFrom = cut
-	}
-	var prints []pendingPrint
-	var dropped map[string]int
-	if printsFrom.Before(d.to) {
-		prints, dropped = reader.printsIn(printsFrom, d.to)
-	}
 	for _, p := range prints {
 		name, visible := q.visible[p.DeviceID]
 		if !visible || p.Record.EndedAt.Before(cut) || (q.snapshot && p.Record.EndedAt.After(q.now)) {
@@ -660,8 +896,7 @@ func (m *module) collectEnergy(q energyQuery) (*energyData, error) {
 }
 
 // printOf prices one print by its printer's own slots between its start and
-// its end. A slot weighs its energy times the share of it the print
-// overlaps; with no energy recorded in that time, the overlap in seconds.
+// its end (meanPrice).
 func (d *energyData) printOf(r *energyReader, id, name string, rec PrintPowerRecord) energyPrint {
 	ended := *rec.EndedAt
 	out := energyPrint{
@@ -688,37 +923,10 @@ func (d *energyData) printOf(r *energyReader, id, name string, rec PrintPowerRec
 	if started.After(ended) {
 		started = ended
 	}
-	lo, hi := float64(started.UnixNano())/1e9, float64(ended.UnixNano())/1e9
-	var byEnergy, byTime struct{ weight, price, night float64 }
-	for slot := started.UTC().Truncate(slotLength).Unix(); float64(slot) <= hi; slot += slotSec {
-		overlap := math.Min(hi, float64(slot+slotSec)) - math.Max(lo, float64(slot))
-		if hi == lo {
-			overlap = 1
-		}
-		if overlap <= 0 {
-			continue
-		}
-		price, night, _ := d.book.priceAt(slot)
-		share := 0.0
-		if night {
-			share = 1
-		}
-		energy := r.whAt(id, slot) * overlap / slotSec
-		byEnergy.weight += energy
-		byEnergy.price += energy * price
-		byEnergy.night += energy * share
-		byTime.weight += overlap
-		byTime.price += overlap * price
-		byTime.night += overlap * share
-	}
-	by := byEnergy
-	if by.weight <= 0 {
-		by = byTime
-	}
-	if by.weight > 0 {
-		out.NightWh = round3(rec.EnergyWh * by.night / by.weight)
+	if price, night, ok := d.book.meanPrice(r, id, started, ended); ok {
+		out.NightWh = round3(rec.EnergyWh * night)
 		if d.priced {
-			cost := round4(rec.EnergyWh / 1000 * by.price / by.weight)
+			cost := roundCost(rec.EnergyWh / 1000 * price)
 			out.Cost = &cost
 		}
 	}
@@ -817,8 +1025,13 @@ func (d *energyData) report() energyReport {
 	}
 	rep.PrintsWh = round3(rep.PrintsWh)
 	if d.priced {
-		printsCost = round4(printsCost)
+		printsCost = roundCost(printsCost)
 		rep.PrintsCost = &printsCost
+	}
+	rep.Files = d.files()
+	rep.FilesTotal = len(rep.Files)
+	if len(rep.Files) > reportFileLimit {
+		rep.Files = rep.Files[:reportFileLimit]
 	}
 	if len(rep.Prints) > reportPrintLimit {
 		rep.Prints = rep.Prints[:reportPrintLimit]
@@ -827,6 +1040,136 @@ func (d *energyData) report() energyReport {
 		rep.Prints = []energyPrint{}
 	}
 	return rep
+}
+
+// notFinished says a print did not run to its end.
+func notFinished(outcome string) bool {
+	switch strings.ToLower(outcome) {
+	case "failed", "cancelled", "interrupted":
+		return true
+	}
+	return false
+}
+
+// files groups the prints of the span by file name: one file on two
+// printers is one row. Energy and cost count the prints with a reading, the
+// averages the ones among them that finished. Most energy first.
+func (d *energyData) files() []energyFile {
+	type sums struct {
+		energyFile
+		cost, doneWh, doneCost float64
+		done                   int
+	}
+	byName := make(map[string]*sums)
+	var order []*sums
+	for _, p := range d.prints {
+		name := p.FileName
+		if name == "Active Print" {
+			name = ""
+		}
+		f := byName[name]
+		if f == nil {
+			f = &sums{energyFile: energyFile{FileName: name}}
+			byName[name] = f
+			order = append(order, f)
+		}
+		f.Prints++
+		if notFinished(p.Outcome) {
+			f.NotFinished++
+		}
+		if p.MeteredSec <= 0 {
+			continue
+		}
+		cost := 0.0
+		if p.Cost != nil {
+			cost = *p.Cost
+		}
+		f.Measured++
+		f.EnergyWh += p.EnergyWh
+		f.cost += cost
+		if strings.EqualFold(p.Outcome, "finished") {
+			f.done++
+			f.doneWh += p.EnergyWh
+			f.doneCost += cost
+		}
+	}
+	out := make([]energyFile, 0, len(order))
+	for _, f := range order {
+		f.EnergyWh = round3(f.EnergyWh)
+		if d.priced {
+			cost := roundCost(f.cost)
+			f.Cost = &cost
+		}
+		if f.done > 0 {
+			avg := round3(f.doneWh / float64(f.done))
+			f.AvgWh = &avg
+			if d.priced {
+				cost := roundCost(f.doneCost / float64(f.done))
+				f.AvgCost = &cost
+			}
+		}
+		out = append(out, f.energyFile)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.EnergyWh != b.EnergyWh {
+			return a.EnergyWh > b.EnergyWh
+		}
+		if a.Prints != b.Prints {
+			return a.Prints > b.Prints
+		}
+		return a.FileName < b.FileName
+	})
+	return out
+}
+
+// summary is the answer of GET /energy/summary, from a read of the current
+// month with totalsOnly.
+func (d *energyData) summary() energySummary {
+	sum := energySummary{
+		Day:          siteDate(d.now),
+		Month:        d.now.Format(monthLayout),
+		Currency:     d.settings.Currency,
+		PriceSet:     d.priced,
+		PriceChanged: d.priceChanged,
+		Recording:    d.recording,
+		Printers:     []energySummaryPrinter{},
+	}
+	if price, night, ok := d.book.priceAt(d.now.UTC().Truncate(slotLength).Unix()); ok {
+		sum.PriceNow, sum.NightNow = &price, night
+	}
+	// The period that holds now.
+	today := sort.Search(len(d.edges), func(i int) bool { return d.edges[i].After(d.now) }) - 1
+	ids := make([]string, 0, len(d.periods))
+	for id := range d.periods {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var day, month figuresAcc
+	for _, id := range ids {
+		var own, ownDay figuresAcc
+		for i, a := range d.periods[id] {
+			own.add(a)
+			if i == today {
+				ownDay = a
+			}
+		}
+		day.add(ownDay)
+		month.add(own)
+		if len(sum.Printers) < reportPrinterLimit {
+			sum.Printers = append(sum.Printers, energySummaryPrinter{DeviceID: id, Today: d.figures(ownDay), ThisMonth: d.figures(own)})
+		}
+	}
+	sum.Today, sum.ThisMonth = d.figures(day), d.figures(month)
+	return sum
+}
+
+func (m *module) buildEnergySummary(visible map[string]string, now time.Time) (energySummary, error) {
+	d, err := m.collectEnergy(energyQuery{span: "month", visible: visible, now: now, totalsOnly: true})
+	if err != nil {
+		return energySummary{}, err
+	}
+	return d.summary(), nil
 }
 
 func (m *module) buildEnergyReport(q energyQuery) (energyReport, error) {
@@ -841,6 +1184,7 @@ func (m *module) buildEnergyReport(q energyQuery) (energyReport, error) {
 
 var (
 	periodsHeader = []string{"period_start", "period_end", "printer", "printer_id", "energy_kwh", "night_energy_kwh", "cost", "currency", "plug_on_hours", "measured_hours", "observed_hours"}
+	filesHeader   = []string{"file", "prints", "not_finished", "measured_prints", "energy_kwh", "cost", "currency", "average_energy_kwh", "average_cost"}
 	printsHeader  = []string{"started", "ended", "printer", "printer_id", "file", "job_id", "outcome", "duration_s", "energy_kwh", "night_energy_kwh", "cost", "currency", "peak_w", "measured_s", "end_estimated"}
 )
 
@@ -894,6 +1238,27 @@ func (d *energyData) csvRows(table string) (header []string, rows [][]string) {
 			})
 		}
 		return printsHeader, rows
+	}
+
+	if table == "files" {
+		amount := func(v *float64) string {
+			if v == nil {
+				return ""
+			}
+			return csvNumber(*v, 4)
+		}
+		for _, f := range d.files() {
+			energy, _, price, label := cells(f.EnergyWh, 0, f.Cost, f.Measured > 0)
+			average := ""
+			if f.AvgWh != nil {
+				average = csvNumber(*f.AvgWh/1000, 4)
+			}
+			rows = append(rows, []string{
+				csvText(f.FileName), strconv.Itoa(f.Prints), strconv.Itoa(f.NotFinished), strconv.Itoa(f.Measured),
+				energy, price, label, average, amount(f.AvgCost),
+			})
+		}
+		return filesHeader, rows
 	}
 
 	ids := d.printerIDs()
@@ -954,8 +1319,8 @@ func writeEnergyCSV(header []string, rows [][]string, offset int) (text string, 
 
 func (d *energyData) export(table string, offset int) energyExport {
 	kind := "energy"
-	if table == "prints" {
-		kind = "prints"
+	if table == "prints" || table == "files" {
+		kind = table
 	}
 	header, rows := d.csvRows(table)
 	text, next := writeEnergyCSV(header, rows, offset)
@@ -987,9 +1352,9 @@ func energyQueryOf(r *http.Request) (q energyQuery, table string, offset int, er
 	switch table = values.Get("table"); table {
 	case "":
 		table = "periods"
-	case "periods", "prints":
+	case "periods", "prints", "files":
 	default:
-		return q, "", 0, fmt.Errorf("%w: table must be periods or prints", errEnergyQuery)
+		return q, "", 0, fmt.Errorf("%w: table must be periods, prints or files", errEnergyQuery)
 	}
 	if raw := values.Get("offset"); raw != "" {
 		if offset, err = strconv.Atoi(raw); err != nil || offset < 0 {
@@ -1059,7 +1424,7 @@ func (m *module) collectEnergyFor(w http.ResponseWriter, r *http.Request, export
 	return d, table, offset, true
 }
 
-// energyRoutes are the routes of the Energy tab. The two reads ask nothing
+// energyRoutes are the routes of the Energy tab. The three reads ask nothing
 // more than the host already took, and answer only printers the caller may
 // see.
 func (m *module) energyRoutes(mux *http.ServeMux) {
@@ -1073,6 +1438,20 @@ func (m *module) energyRoutes(mux *http.ServeMux) {
 		rep := d.report()
 		rep.CanConfigure = m.mayHint(r.Context(), m.principalOf(r), mayConfigure, "")
 		answer(w, http.StatusOK, rep)
+	})
+
+	mux.HandleFunc("GET /energy/summary", func(w http.ResponseWriter, r *http.Request) {
+		visible, err := m.visiblePrinters(r.Context(), m.principalOf(r))
+		if err != nil {
+			refuse(w, r, InternalError.New(err.Error()))
+			return
+		}
+		sum, err := m.buildEnergySummary(visible, m.clock())
+		if err != nil {
+			refuse(w, r, InternalError.New(err.Error()))
+			return
+		}
+		answer(w, http.StatusOK, sum)
 	})
 
 	mux.HandleFunc("GET /energy/export", func(w http.ResponseWriter, r *http.Request) {

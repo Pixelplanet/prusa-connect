@@ -181,6 +181,8 @@ func (c DeviceConfig) driverSubscriptions() []string {
 			fmt.Sprintf("shellies/%s/online", id),
 			fmt.Sprintf("shellies/%s/relay/%d", id, zeroIdx),
 			fmt.Sprintf("shellies/%s/relay/%d/power", id, zeroIdx),
+			fmt.Sprintf("shellies/%s/overtemperature", id),
+			fmt.Sprintf("shellies/%s/info", id),
 		}
 	case DriverShellyGen2:
 		prefix := normalizeMQTTPrefix(c.TasmotaTopic)
@@ -190,6 +192,7 @@ func (c DeviceConfig) driverSubscriptions() []string {
 		return []string{
 			fmt.Sprintf("%s/online", prefix),
 			fmt.Sprintf("%s/status/switch:%d", prefix, zeroIdx),
+			fmt.Sprintf("%s/status/wifi", prefix),
 		}
 	case DriverZigbee2MQTT:
 		base := normalizeZ2MTopic(c.TasmotaTopic)
@@ -343,6 +346,7 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 					case "on":
 						plug.setRelayState(relayNum, "ON")
 						plug.LastError = ""
+						plug.setProtection(relayNum, "")
 						plug.UpdatedAt = &now
 						m.notifyWaitersLocked(key, relayNum, stateEvent{State: "ON"})
 					case "off":
@@ -352,6 +356,7 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 					case "overpower":
 						plug.setRelayState(relayNum, "OFF")
 						plug.LastError = "overpower protection triggered"
+						plug.setProtection(relayNum, protectOverpower)
 						plug.UpdatedAt = &now
 						m.notifyWaitersLocked(key, relayNum, stateEvent{State: "OFF", Err: "overpower protection triggered"})
 					}
@@ -367,6 +372,31 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 					plug.UpdatedAt = &now
 					handled = true
 				}
+			case len(parts) == 3 && parts[2] == "overtemperature":
+				// The whole device is too hot. Its relays are off until it
+				// has cooled down.
+				switch payload {
+				case "1":
+					plug.setProtection(0, protectOvertemp)
+				case "0":
+					if plug.protections[0] == protectOvertemp {
+						plug.setProtection(0, "")
+					}
+				}
+				plug.UpdatedAt = &now
+				handled = true
+			case len(parts) == 3 && parts[2] == "info" && strings.HasPrefix(payload, "{"):
+				// Published by the firmware by itself. Only the signal is
+				// read; the name of the network is not.
+				var info struct {
+					WifiSta struct {
+						RSSI *float64 `json:"rssi"`
+					} `json:"wifi_sta"`
+				}
+				if json.Unmarshal(payloadBytes, &info) == nil && info.WifiSta.RSSI != nil {
+					plug.setWifi(*info.WifiSta.RSSI)
+				}
+				handled = true
 			}
 		}
 	}
@@ -390,18 +420,28 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 				plug.Online = &on
 				plug.UpdatedAt = &now
 				handled = true
+			} else if msgTopic == prefix+"/status/wifi" && strings.HasPrefix(payload, "{") {
+				var wifi struct {
+					RSSI *float64 `json:"rssi"`
+				}
+				if json.Unmarshal(payloadBytes, &wifi) == nil && wifi.RSSI != nil {
+					m.ensureDriverPlugLocked(key, d, prefix).setWifi(*wifi.RSSI)
+				}
+				handled = true
 			} else if msgTopic == fmt.Sprintf("%s/status/switch:%d", prefix, zeroIdx) && strings.HasPrefix(payload, "{") {
 				var st struct {
 					Output  *bool    `json:"output"`
 					APower  *float64 `json:"apower"`
 					Voltage *float64 `json:"voltage"`
 					Current *float64 `json:"current"`
+					Errors  []string `json:"errors"`
 				}
 				if json.Unmarshal(payloadBytes, &st) == nil {
 					plug := m.ensureDriverPlugLocked(key, d, prefix)
 					online := true
 					plug.Online = &online
 					plug.UpdatedAt = &now
+					plug.setProtection(relay, shellyProtection(st.Errors))
 					if st.Output != nil {
 						state := "OFF"
 						if *st.Output {
@@ -600,6 +640,23 @@ func (m *module) handleDriverMQTTPacket(msgTopic string, payloadBytes []byte, no
 	}
 	return handled
 }
+
+// shellyProtection is the protection a Shelly Gen2+ switch names in the
+// errors of its status, the gravest first, or nothing.
+func shellyProtection(faults []string) string {
+	for _, kind := range []string{protectOvertemp, protectOverpower, protectOvervoltage, protectUndervoltage} {
+		for _, fault := range faults {
+			if strings.EqualFold(strings.TrimSpace(fault), kind) {
+				return kind
+			}
+		}
+	}
+	return ""
+}
+
+// shellyWifiEvery is how often a Shelly read by address is asked for its
+// Wi-Fi signal.
+const shellyWifiEvery = time.Minute
 
 func (m *module) ensureDriverPlugLocked(key, driver, friendly string) *PlugTelemetry {
 	plug, ok := m.plugs[key]
@@ -898,6 +955,7 @@ func (m *module) pollShellyHTTPPlug(ctx context.Context, cfg DeviceConfig) error
 			APower  *float64 `json:"apower"`
 			Voltage *float64 `json:"voltage"`
 			Current *float64 `json:"current"`
+			Errors  []string `json:"errors"`
 		}
 		if json.Unmarshal(raw, &gen2) == nil && gen2.Output != nil {
 			now := time.Now()
@@ -922,7 +980,41 @@ func (m *module) pollShellyHTTPPlug(ctx context.Context, cfg DeviceConfig) error
 			if gen2.Current != nil {
 				plug.CurrentAmps = gen2.Current
 			}
+			plug.setProtection(relay, shellyProtection(gen2.Errors))
+			asked := m.clock()
+			askWifi := plug.wifiAt.IsZero() || asked.Sub(plug.wifiAt) >= shellyWifiEvery || asked.Before(plug.wifiAt)
+			if askWifi {
+				plug.wifiAt = asked
+			}
 			m.mu.Unlock()
+
+			// The signal and what the relay does after a power cut are two
+			// more questions to the same plug. They are asked once a minute,
+			// and an answer that does not come changes nothing.
+			if askWifi {
+				var relayCfg struct {
+					InitialState string `json:"initial_state"`
+				}
+				cfgStatus, cfgRaw, cfgErr := m.shellyHTTPRequest(ctx, cfg, fmt.Sprintf("/rpc/Switch.GetConfig?id=%d", zeroIdx))
+				if cfgErr == nil && cfgStatus >= 200 && cfgStatus < 300 && json.Unmarshal(cfgRaw, &relayCfg) == nil {
+					m.mu.Lock()
+					if held := m.plugs[key]; held != nil {
+						held.setAfterPowerCut(relay, shellyGen2AfterPowerCut(relayCfg.InitialState))
+					}
+					m.mu.Unlock()
+				}
+				var wifi struct {
+					RSSI *float64 `json:"rssi"`
+				}
+				wifiStatus, wifiRaw, wifiErr := m.shellyHTTPRequest(ctx, cfg, "/rpc/Wifi.GetStatus")
+				if wifiErr == nil && wifiStatus >= 200 && wifiStatus < 300 && json.Unmarshal(wifiRaw, &wifi) == nil && wifi.RSSI != nil {
+					m.mu.Lock()
+					if held := m.plugs[key]; held != nil {
+						held.setWifi(*wifi.RSSI)
+					}
+					m.mu.Unlock()
+				}
+			}
 			return nil
 		}
 	}
@@ -939,6 +1031,10 @@ func (m *module) pollShellyHTTPPlug(ctx context.Context, cfg DeviceConfig) error
 				Meters []struct {
 					Power float64 `json:"power"`
 				} `json:"meters"`
+				Overtemperature bool `json:"overtemperature"`
+				WifiSta         struct {
+					RSSI *float64 `json:"rssi"`
+				} `json:"wifi_sta"`
 			}
 			if json.Unmarshal(raw, &gen1) == nil && len(gen1.Relays) > zeroIdx {
 				now := time.Now()
@@ -956,15 +1052,46 @@ func (m *module) pollShellyHTTPPlug(ctx context.Context, cfg DeviceConfig) error
 				plug.setRelayState(relay, state)
 				if r.Overpower {
 					plug.LastError = "overpower protection triggered"
+					plug.setProtection(relay, protectOverpower)
 				} else {
 					plug.LastError = ""
+					plug.setProtection(relay, "")
+				}
+				if gen1.Overtemperature {
+					plug.setProtection(0, protectOvertemp)
+				} else if plug.protections[0] == protectOvertemp {
+					plug.setProtection(0, "")
+				}
+				if gen1.WifiSta.RSSI != nil {
+					plug.setWifi(*gen1.WifiSta.RSSI)
 				}
 				if len(gen1.Meters) > zeroIdx {
 					w := gen1.Meters[zeroIdx].Power
 					plug.PowerWatts = &w
 					plug.meterAt = now
 				}
+				asked := m.clock()
+				askSettings := plug.wifiAt.IsZero() || asked.Sub(plug.wifiAt) >= shellyWifiEvery || asked.Before(plug.wifiAt)
+				if askSettings {
+					plug.wifiAt = asked
+				}
 				m.mu.Unlock()
+
+				// What the relay does after a power cut is in its settings, a
+				// second question that is asked once a minute.
+				if askSettings {
+					var relaySettings struct {
+						DefaultState string `json:"default_state"`
+					}
+					setStatus, setRaw, setErr := m.shellyHTTPRequest(ctx, cfg, fmt.Sprintf("/settings/relay/%d", zeroIdx))
+					if setErr == nil && setStatus >= 200 && setStatus < 300 && json.Unmarshal(setRaw, &relaySettings) == nil {
+						m.mu.Lock()
+						if held := m.plugs[key]; held != nil {
+							held.setAfterPowerCut(relay, shellyGen1AfterPowerCut(relaySettings.DefaultState))
+						}
+						m.mu.Unlock()
+					}
+				}
 				return nil
 			}
 		}

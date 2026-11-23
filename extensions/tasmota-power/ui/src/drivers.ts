@@ -318,6 +318,7 @@ export const configOf = (
     auto_off_after_print: existing?.auto_off_after_print ?? false,
     auto_off_default: existing?.auto_off_default,
     cooldown_sec: existing?.cooldown_sec,
+    idle_off_min: existing?.idle_off_min,
   };
 
   switch (DRIVER_FIELDS[draft.driver].address) {
@@ -370,17 +371,19 @@ export const clearedConfig = (
   auto_off_after_print: existing?.auto_off_after_print ?? false,
   auto_off_default: existing?.auto_off_default,
   cooldown_sec: existing?.cooldown_sec,
+  idle_off_min: existing?.idle_off_min,
 });
 
 /**
- * The request that changes one printer's auto-off choices and nothing of its
- * plug. A saved password stays saved: the listing never carries it.
+ * The request that changes one printer's auto-off choices, or its idle time,
+ * and nothing of its plug. A saved password stays saved: the listing never carries it.
  */
 export const withAutoOff = (
   existing: DeviceConfig,
   changes: {
     auto_off_after_print?: boolean;
     cooldown_sec?: number | undefined;
+    idle_off_min?: number | undefined;
   },
 ): DeviceConfig => ({
   ...existing,
@@ -390,6 +393,8 @@ export const withAutoOff = (
     changes.auto_off_after_print ?? existing.auto_off_after_print,
   cooldown_sec:
     'cooldown_sec' in changes ? changes.cooldown_sec : existing.cooldown_sec,
+  idle_off_min:
+    'idle_off_min' in changes ? changes.idle_off_min : existing.idle_off_min,
 });
 
 /**

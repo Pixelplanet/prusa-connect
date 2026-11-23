@@ -6,12 +6,16 @@
   These values are the process's own object, apart from the other settings,
   and a save sends only what changed. A field shows what is saved until a
   person types into it.
+
+  With a price saved, the pane says what this month costs at it and links to
+  the Energy tab, so a person sees at once what the price did.
 -->
 <script lang="ts">
   import {
     Alert,
     AlertDescription,
     Button,
+    Combobox,
     Input,
     ListingSkeleton,
     Select,
@@ -29,10 +33,19 @@
     EnergySettingsResponse,
     PriceChange,
   } from '../api';
-  import { browserZone, hourLabel } from '../energy';
+  import {
+    browserZone,
+    factOf,
+    hasFigure,
+    hourLabel,
+    zoneItems,
+  } from '../energy';
   import FaultNote from '../fault-note.svelte';
+  import { formatCost } from '../format';
   import { heldHost } from '../host';
   import { decimalOf, typed, wholeOf } from '../input';
+  import LinkButton from '../link-button.svelte';
+  import { energyHref } from '../links';
   import { powerFor } from '../power.svelte';
   import { PANE_BODY } from './pane-body';
   import SettingRow from './setting-row.svelte';
@@ -85,6 +98,7 @@
     power.api.getEnergySettings().then(
       (read) => {
         saved = read;
+        void power.refreshSummary();
       },
       (thrown: unknown) => {
         loadFault = thrown;
@@ -104,6 +118,11 @@
 
   const zone = $derived(zoneText ?? saved?.time_zone ?? '');
   const zoneChanged = $derived(zone.trim() !== (saved?.time_zone ?? ''));
+  /**
+   * The zones to pick from. The saved zone and this browser's are always
+   * among them: the process may know a name this browser does not list.
+   */
+  const zones = $derived(zoneItems([saved?.time_zone ?? '', here]));
 
   const currency = $derived(currencyText ?? saved?.currency ?? '');
   const currencyChanged = $derived(currency.trim() !== (saved?.currency ?? ''));
@@ -177,6 +196,27 @@
     savedPrice !== null && draftPrice !== undefined && priceChanged,
   );
 
+  /**
+   * What this month costs at the saved price, in words. Undefined with no
+   * price, while the fields hold another price, and until the figures are read.
+   */
+  const priceResult = $derived.by((): string | undefined => {
+    const summary = power.summary;
+    if (saved === undefined || saved.price === null) return undefined;
+    if (priceChanged || summary === undefined) return undefined;
+    const month = summary.this_month;
+    if (!hasFigure(factOf(month)) || month.cost === null) {
+      return t('power.automation.energy.result.none');
+    }
+
+    return t(
+      summary.price_changed
+        ? 'power.automation.energy.result.mixed'
+        : 'power.automation.energy.result.month',
+      { cost: formatCost(month.cost, summary.currency) },
+    );
+  });
+
   const dirty = $derived(
     saved !== undefined &&
       (keepChanged || zoneChanged || currencyChanged || priceChanged || paused),
@@ -218,7 +258,10 @@
     fault = undefined;
     justSaved = false;
     try {
-      saved = await power.api.saveEnergySettings(changeOf());
+      const answer = await power.api.saveEnergySettings(changeOf());
+      // The month is read at the new price before the pane says anything.
+      await power.refreshSummary();
+      saved = answer;
       keepText = undefined;
       zoneText = undefined;
       currencyText = undefined;
@@ -292,16 +335,30 @@
           description={t('power.automation.energy.zone.hint')}
         >
           {#snippet control()}
-            <div class="w-56">
-              <Input
-                type="text"
-                autocomplete="off"
-                spellcheck={false}
-                aria-labelledby={`${uid}-zone-label`}
-                aria-describedby={`${uid}-zone-description`}
-                value={zone}
-                oninput={typed(edit((value) => (zoneText = value)))}
-              />
+            <div class="w-72 max-w-full" data-part="zone">
+              {#if zones.length > 0}
+                <Combobox
+                  items={zones}
+                  value={zone === '' ? undefined : zone}
+                  onPick={edit((picked: string | undefined) => {
+                    zoneText = picked ?? '';
+                  })}
+                  label={t('power.automation.energy.zone.label')}
+                  placeholder={t('power.automation.energy.zone.server')}
+                  noneLabel={t('power.automation.energy.zone.server')}
+                  aria-describedby={`${uid}-zone-description`}
+                />
+              {:else}
+                <Input
+                  type="text"
+                  autocomplete="off"
+                  spellcheck={false}
+                  aria-labelledby={`${uid}-zone-label`}
+                  aria-describedby={`${uid}-zone-description`}
+                  value={zone}
+                  oninput={typed(edit((value) => (zoneText = value)))}
+                />
+              {/if}
             </div>
             {#if here !== '' && zone.trim() !== here}
               <Button
@@ -504,6 +561,18 @@
         {#if justSaved}
           <Alert variant="success" data-part="saved">
             <AlertDescription>{t('power.connections.saved')}</AlertDescription>
+          </Alert>
+        {/if}
+        {#if priceResult !== undefined}
+          <Alert data-part="price-result">
+            <AlertDescription>
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <span>{priceResult}</span>
+                <LinkButton href={energyHref(host)}>
+                  {t('power.automation.energy.result.open')}
+                </LinkButton>
+              </div>
+            </AlertDescription>
           </Alert>
         {/if}
       {/if}

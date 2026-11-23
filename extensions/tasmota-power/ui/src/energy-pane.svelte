@@ -1,11 +1,17 @@
 <!--
   The Energy view of the Power Control page: what the printers used and cost
-  over a day, a week, a month or a year, as four figures, a chart of the
-  period and a table of the printers or of the prints.
+  over a day, a week, a month or a year, as four figures, how much of the
+  energy went into printing and how much was used while idle, a chart of the
+  period and a table of the printers, of the prints or of the files.
 
   The process works out every sum, the cost and the days, so this pane only
   asks and draws. It makes its own reads, apart from the page's five-second
   poll, and reads again once a minute while it shows the period that runs now.
+  Two things are worked out here: what a running month or year is on course
+  for, and which of energy and cost the chart draws.
+
+  A link from another screen can name the printer to narrow to, in the
+  address of the page. It is not kept as the person's own choice.
 
   A read that fails leaves the figures of the last one on screen. The toolbar
   then goes back to those figures, and the note about the failure offers to
@@ -19,6 +25,7 @@
     Card,
     CardContent,
     EmptyState,
+    Progress,
     Select,
     SelectContent,
     SelectItem,
@@ -37,6 +44,7 @@
     browserOffsetSec,
     browserZone,
     changeOf,
+    courseOf,
     downloadCsv,
     factOf,
     factText,
@@ -46,26 +54,32 @@
     spanLabel,
   } from './energy';
   import EnergyBars from './energy-bars.svelte';
+  import EnergyFiles from './energy-files.svelte';
   import EnergyPrinters from './energy-printers.svelte';
   import EnergyPrints from './energy-prints.svelte';
   import FaultNote from './fault-note.svelte';
   import { formatCost, formatEnergy, formatHours, formatShare } from './format';
   import { heldHost } from './host';
   import LinkButton from './link-button.svelte';
-  import { settingsTabHref } from './links';
+  import { askedInAddress, DEVICE_PARAM, settingsTabHref } from './links';
   import { powerFor } from './power.svelte';
 
   /** The keys the choices are kept under, in this module's own store. */
   const SPAN_KEY = 'power-energy-span';
   const DEVICE_KEY = 'power-energy-device';
   const TABLE_KEY = 'power-energy-table';
+  const MEASURE_KEY = 'power-energy-measure';
 
   /** How often the period that runs now is read again. */
   const REFRESH_MS = 60_000;
   /** The value of "All printers" in the list: an empty value means no choice. */
   const ALL = 'all';
 
-  type TableKind = 'printers' | 'prints';
+  type TableKind = 'printers' | 'prints' | 'files';
+  const isTable = (value: string | undefined): value is TableKind =>
+    value === 'printers' || value === 'prints' || value === 'files';
+  /** What the bars of the chart stand for. */
+  type Measure = 'energy' | 'cost';
 
   /** A period and a printer: what a read asks for and what a report shows. */
   interface Choice {
@@ -89,7 +103,8 @@
 
   const storedSpan = host.store.get(SPAN_KEY);
   const firstSpan: EnergySpan = isSpan(storedSpan) ? storedSpan : 'month';
-  const firstDevice = host.store.get(DEVICE_KEY) ?? '';
+  const firstDevice =
+    askedInAddress(DEVICE_PARAM) ?? host.store.get(DEVICE_KEY) ?? '';
 
   // What the toolbar shows: the choices that are asked for while a read
   // runs, and the choices of the report on screen once the read ended, also
@@ -99,8 +114,14 @@
   let at = $state<string | undefined>(undefined);
   /** The printer the figures are narrowed to, '' for all. */
   let device = $state(firstDevice);
+  const storedTable = host.store.get(TABLE_KEY);
   let table = $state<TableKind>(
-    host.store.get(TABLE_KEY) === 'prints' ? 'prints' : 'printers',
+    isTable(storedTable) ? storedTable : 'printers',
+  );
+
+  /** What a person chose for the chart. Cost needs a price, see `measure`. */
+  let measureChoice = $state<Measure>(
+    host.store.get(MEASURE_KEY) === 'cost' ? 'cost' : 'energy',
   );
 
   /** The read that is asked for. A new object asks, also for the same again. */
@@ -223,9 +244,15 @@
   };
 
   const pickTable = (next: string): void => {
-    if (next !== 'printers' && next !== 'prints') return;
+    if (!isTable(next)) return;
     table = next;
     host.store.set(TABLE_KEY, next);
+  };
+
+  const pickMeasure = (next: string): void => {
+    if (next !== 'energy' && next !== 'cost') return;
+    measureChoice = next;
+    host.store.set(MEASURE_KEY, next);
   };
 
   /** The printers of the list: all, each one with a record, and the chosen one. */
@@ -253,6 +280,17 @@
   const totalFact = $derived(report ? factOf(report.total) : 'none');
   /** The period shown is the one that runs now, so it is not whole yet. */
   const running = $derived(report?.next_at === '');
+  /** With no price the chart has only energy to draw. */
+  const measure = $derived<Measure>(
+    report?.price_set === true ? measureChoice : 'energy',
+  );
+  /**
+   * What the running month or year is on course for, as a factor on its
+   * total. It is worked out when the figures are read, which is once a minute.
+   */
+  const course = $derived(
+    report === undefined ? undefined : courseOf(report, Date.now()),
+  );
 
   /** The printers the figures are about: the chosen one, or all. */
   const scope = $derived(
@@ -293,9 +331,26 @@
     if (report === undefined) return { title };
     const { total, previous, currency } = report;
     if (!report.price_set) {
-      return { title, caption: t('power.energy.total.noPrice') };
+      return {
+        title,
+        caption: t(
+          report.can_configure
+            ? 'power.energy.total.noPrice'
+            : 'power.energy.total.noPriceAsk',
+        ),
+      };
     }
-    if (!hasFigure(totalFact) || total.cost === null) return { title };
+    // A card with no figure says why, as the Energy card beside it does.
+    if (totalFact === 'none') {
+      return { title, caption: t('power.energy.total.costNoRecord') };
+    }
+    if (totalFact === 'off') {
+      return { title, caption: t('power.energy.total.costOff') };
+    }
+    if (totalFact === 'notMeasured') {
+      return { title, caption: t('power.energy.total.costNotMeasured') };
+    }
+    if (total.cost === null) return { title };
     const value = formatCost(total.cost, currency);
     const before = previous?.cost ?? null;
     if (before === null) return { title, value };
@@ -433,6 +488,33 @@
     };
   });
 
+  /**
+   * How the energy of the period splits into printing and idle. Undefined
+   * with no figure, with nothing used, and where the process says no split.
+   */
+  const split = $derived.by(() => {
+    if (report === undefined || !hasFigure(totalFact)) return undefined;
+    const { total, currency } = report;
+    if (total.energy_wh <= 0 || total.print_wh === undefined) return undefined;
+    const part = (wattHours: number) => ({
+      energy: formatEnergy(wattHours),
+      percent: formatShare(wattHours / total.energy_wh),
+    });
+    const unknown = total.split_unknown_wh ?? 0;
+
+    return {
+      share: Math.min(1, total.print_wh / total.energy_wh),
+      printing: part(total.print_wh),
+      idle: part(total.idle_wh ?? 0),
+      unknown: unknown > 0 ? part(unknown) : undefined,
+      idleCost:
+        typeof total.idle_cost === 'number'
+          ? formatCost(total.idle_cost, currency)
+          : undefined,
+      estimated: total.split_estimated === true,
+    };
+  });
+
   /** Which line about the time zone the pane shows, if any. */
   const zoneNotice = $derived.by(
     (): 'offer' | 'server' | 'named' | undefined => {
@@ -461,9 +543,9 @@
   };
 
   /**
-   * Saves the table on screen for the period on screen. The Prints table is
-   * narrowed to the chosen printer and so is its file. The Printers table
-   * lists every printer, so its file holds every printer too.
+   * Saves the table on screen for the period on screen. The Prints and the
+   * Files table are narrowed to the chosen printer and so is their file. The
+   * Printers table lists every printer, so its file holds every printer too.
    */
   const saveCsv = async (): Promise<void> => {
     if (report === undefined) return;
@@ -475,9 +557,9 @@
         {
           span: report.span,
           at: report.at,
-          device: table === 'prints' ? report.device : '',
+          device: table === 'printers' ? '' : report.device,
         },
-        table === 'prints' ? 'prints' : 'periods',
+        table === 'printers' ? 'periods' : table,
       );
     } catch (thrown) {
       actionFault = thrown;
@@ -697,7 +779,15 @@
           {...!report.price_set && report.can_configure
             ? { action: setPrice }
             : {}}
-        />
+        >
+          {#if course !== undefined && report.total.cost !== null && costCard.value !== undefined}
+            <p class="text-caption text-muted-foreground" data-part="course">
+              {t('power.energy.total.course', {
+                amount: formatCost(report.total.cost * course, report.currency),
+              })}
+            </p>
+          {/if}
+        </StatusCard>
       </div>
       <div class="contents" data-part="energy-used">
         <StatusCard
@@ -707,6 +797,16 @@
           value={energyCard.value}
           caption={energyCard.caption}
         >
+          {#if course !== undefined && energyCard.value !== undefined}
+            <p
+              class="text-caption text-muted-foreground"
+              data-part="course-energy"
+            >
+              {t('power.energy.total.course', {
+                amount: formatEnergy(report.total.energy_wh * course),
+              })}
+            </p>
+          {/if}
           {#if partly}
             <p class="text-caption text-muted-foreground" data-part="partly">
               {t('power.energy.cell.partly')}
@@ -730,8 +830,75 @@
       </div>
     </div>
 
+    {#if split !== undefined}
+      <Card density="compact" data-part="energy-split">
+        <CardContent class="flex flex-col gap-2">
+          <div
+            class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1"
+          >
+            <p class="text-sm font-medium">{t('power.energy.split.label')}</p>
+            {#if split.idleCost !== undefined}
+              <p class="text-sm tabular-nums" data-part="split-idle-cost">
+                {t('power.energy.split.idleCost', { cost: split.idleCost })}
+              </p>
+            {/if}
+          </div>
+          <Progress
+            value={split.share * 100}
+            aria-label={t('power.energy.split.printing', split.printing)}
+          />
+          <div
+            class="flex flex-wrap justify-between gap-x-4 gap-y-1 text-sm tabular-nums"
+          >
+            <span data-part="split-printing">
+              {t('power.energy.split.printing', split.printing)}
+            </span>
+            {#if split.unknown !== undefined}
+              <span class="text-muted-foreground" data-part="split-unknown">
+                {t('power.energy.split.unknown', split.unknown)}
+              </span>
+            {/if}
+            <span data-part="split-idle">
+              {t('power.energy.split.idle', split.idle)}
+            </span>
+          </div>
+          <p class="text-muted-foreground text-xs">
+            {t('power.energy.split.note')}
+          </p>
+          {#if split.estimated}
+            <p
+              class="text-muted-foreground text-xs"
+              data-part="split-estimated"
+            >
+              {t('power.energy.split.estimated')}
+            </p>
+          {/if}
+        </CardContent>
+      </Card>
+    {/if}
+
     <Card density="compact">
-      <CardContent>
+      <CardContent class="flex flex-col gap-3">
+        {#if report.price_set && totalFact !== 'none'}
+          <div class="flex justify-end">
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              size="sm"
+              value={measure}
+              onValueChange={pickMeasure}
+              aria-label={t('power.energy.measure.label')}
+              data-part="energy-measure"
+            >
+              <ToggleGroupItem value="energy" data-measure="energy">
+                {t('power.energy.measure.energy')}
+              </ToggleGroupItem>
+              <ToggleGroupItem value="cost" data-measure="cost">
+                {t('power.energy.measure.cost')}
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </div>
+        {/if}
         {#if totalFact === 'none'}
           <p
             class="text-muted-foreground flex h-40 items-center justify-center text-sm"
@@ -740,12 +907,13 @@
             {t('power.energy.emptySpan')}
           </p>
         {:else}
-          {#key `${report.span} ${report.at} ${report.device}`}
+          {#key `${report.span} ${report.at} ${report.device} ${measure}`}
             <EnergyBars
               points={report.points}
               currency={report.currency}
               priceSet={report.price_set}
               span={report.span}
+              {measure}
             />
           {/key}
         {/if}
@@ -769,6 +937,9 @@
             <ToggleGroupItem value="prints" data-table="prints">
               {t('power.energy.table.prints')}
             </ToggleGroupItem>
+            <ToggleGroupItem value="files" data-table="files">
+              {t('power.energy.table.files')}
+            </ToggleGroupItem>
           </ToggleGroup>
           <Button
             variant="secondary"
@@ -784,6 +955,13 @@
           <EnergyPrints
             prints={report.prints}
             total={report.prints_total}
+            currency={report.currency}
+            priceSet={report.price_set}
+          />
+        {:else if table === 'files'}
+          <EnergyFiles
+            files={report.files ?? []}
+            total={report.files_total ?? 0}
             currency={report.currency}
             priceSet={report.price_set}
           />

@@ -1,6 +1,7 @@
 <!--
   The printers of the Energy view: what each used and cost in the period,
-  its share of the fleet, how long its plug was on and how many prints ended.
+  its share of the fleet, what it used while idle, how long its plug was on
+  and how many prints ended.
   The list is the whole fleet also while the figures above are narrowed to
   one printer, so the share stays a share of everything.
 
@@ -26,7 +27,7 @@
   import type { EnergyPrinter } from './api';
   import { factOf, hasFigure } from './energy';
   import EnergyFigure from './energy-figure.svelte';
-  import { formatCost, formatHours, formatShare } from './format';
+  import { formatCost, formatEnergy, formatHours, formatShare } from './format';
   import { heldHost } from './host';
   import { artworkOf } from './plug-line';
 
@@ -58,6 +59,28 @@
   );
 
   /**
+   * What a printer used with no print running. 'unknown' where none of its
+   * records says whether a print ran, undefined where there is nothing to say.
+   */
+  const idleOf = (
+    printer: EnergyPrinter,
+  ): { energy: string; cost: string | undefined } | 'unknown' | undefined => {
+    if (printer.print_wh === undefined || printer.idle_wh === undefined) {
+      return undefined;
+    }
+    const unknown = printer.split_unknown_wh ?? 0;
+    if (printer.energy_wh > 0 && unknown >= printer.energy_wh) return 'unknown';
+
+    return {
+      energy: formatEnergy(printer.idle_wh),
+      cost:
+        priceSet && typeof printer.idle_cost === 'number'
+          ? formatCost(printer.idle_cost, currency)
+          : undefined,
+    };
+  };
+
+  /**
    * The name column. It asks for two fifths of the table and has no least
    * width, so it gives way to the figures and its text is cut to fit.
    */
@@ -83,6 +106,9 @@
         {/if}
         <TableHead class="hidden @xl:table-cell">
           {t('power.energy.col.share')}
+        </TableHead>
+        <TableHead class="hidden text-end! @3xl:table-cell">
+          {t('power.energy.col.idle')}
         </TableHead>
         <TableHead class="hidden text-end! @3xl:table-cell">
           {t('power.energy.col.on')}
@@ -142,6 +168,28 @@
                   {formatShare(share)}
                 </span>
               </div>
+            {/if}
+          </TableCell>
+          <TableCell
+            class="hidden text-end tabular-nums @3xl:table-cell"
+            data-part="idle"
+          >
+            {#if figure}
+              {@const idle = idleOf(printer)}
+              {#if idle === 'unknown'}
+                <span class="text-muted-foreground">
+                  {t('power.energy.cell.splitUnknown')}
+                </span>
+              {:else if idle !== undefined}
+                <div class="flex flex-col">
+                  <span>{idle.energy}</span>
+                  {#if idle.cost !== undefined}
+                    <span class="text-muted-foreground text-xs">
+                      {idle.cost}
+                    </span>
+                  {/if}
+                </div>
+              {/if}
             {/if}
           </TableCell>
           <TableCell class="hidden text-end tabular-nums @3xl:table-cell">

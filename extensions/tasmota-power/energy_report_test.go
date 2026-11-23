@@ -596,6 +596,7 @@ func TestEnergyRoutesRefuseABadQuery(t *testing.T) {
 		"/energy?at=21.11.2026",
 		"/energy/export?span=hour",
 		"/energy/export?table=printers",
+		"/energy/export?table=bogus",
 		"/energy/export?offset=-1",
 		"/energy/export?offset=abc",
 		"/energy/export?as_of=abc",
@@ -622,6 +623,11 @@ func TestEnergyRoutesRefuseABadQuery(t *testing.T) {
 	q, table, offset, err := energyQueryOf(req)
 	if err != nil || q.span != "week" || q.at != "2026-11-20" || q.device != "p1" || table != "prints" || offset != 4000 {
 		t.Errorf("read %+v, table %q, offset %d: %v", q, table, offset, err)
+	}
+	if req, _ = http.NewRequest("GET", "/energy/export?table=files", nil); req != nil {
+		if _, table, _, err = energyQueryOf(req); err != nil || table != "files" {
+			t.Errorf("table=files: table %q: %v", table, err)
+		}
 	}
 	if req, _ = http.NewRequest("GET", "/energy", nil); req != nil {
 		if _, table, offset, err = energyQueryOf(req); err != nil || table != "periods" || offset != 0 {
@@ -977,5 +983,622 @@ func TestACSVPartStaysUnderTheHostBound(t *testing.T) {
 	}
 	if rows != 1501 || parts < 3 {
 		t.Fatalf("%d rows in %d parts, want 1501 rows in several parts", rows, parts)
+	}
+}
+
+func TestAnInterruptedPrintIsNamedInTheCSV(t *testing.T) {
+	m := reportModule(t, "UTC")
+	rec := printRecord("benchy.gcode", utc(11, 20, 12, 0), time.Minute, 1)
+	rec.Outcome, rec.EndEstimated = "interrupted", true
+	queuePrint(m, "p1", rec)
+
+	rows := csvOf(t, exportOf(t, m, energyQuery{span: "month", visible: map[string]string{"p1": "Printer"}}, "prints"))
+	if len(rows) != 2 || rows[1][6] != "interrupted" || rows[1][14] != "true" {
+		t.Fatalf("rows = %q; want one print with the outcome interrupted", rows)
+	}
+	if rep := reportOf(t, m, "month", "", "", "p1"); len(rep.Prints) != 1 || rep.Prints[0].Outcome != "interrupted" {
+		t.Fatalf("report prints = %+v", rep.Prints)
+	}
+}
+
+// --- Printing against idle ---
+
+// splitSlot records wh in the quarter hour at at, of which prt went into a
+// print, the way this build records it.
+func splitSlot(m *module, id string, at time.Time, wh, prt float64) {
+	half := 450 * time.Second
+	m.mu.Lock()
+	m.recordEnergyLocked(id, at, at.Add(half), energyStep{wh: prt, observed: true, on: true, metered: true, printing: true})
+	m.recordEnergyLocked(id, at.Add(half), at.Add(2*half), energyStep{wh: wh - prt, observed: true, on: true, metered: true})
+	m.mu.Unlock()
+}
+
+// oldSlot records wh in the quarter hour at at the way a build before the
+// split did: with no print share.
+func oldSlot(m *module, id string, at time.Time, wh float64) {
+	slot(m, id, at, wh)
+	at = at.UTC()
+	m.mu.Lock()
+	acc := &m.energy.pending[at.Format(dayLayout)][id][at.Hour()*4+at.Minute()/15]
+	acc.Kn, acc.Prt = 0, 0
+	m.mu.Unlock()
+}
+
+func addsUp(f energyFigures) bool {
+	return round3(f.PrintWh+f.IdleWh+f.SplitUnknownWh) == f.EnergyWh && f.PrintWh >= 0 && f.IdleWh >= 0 && f.SplitUnknownWh >= 0
+}
+
+func TestIdleIsWhatNoPrintUsed(t *testing.T) {
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{nightPrice(22, 6)} })
+	splitSlot(m, "p1", utc(11, 19, 21, 45), 100, 60) // day, 0.40: 40 Wh idle
+	splitSlot(m, "p1", utc(11, 19, 22, 0), 200, 50)  // night, 0.20: 150 Wh idle
+	slot(m, "p1", utc(11, 19, 23, 0), 10)            // no print at all
+
+	total := reportOf(t, m, "day", "2026-11-19", "", "p1").Total
+	if total.EnergyWh != 310 || total.PrintWh != 110 || total.IdleWh != 200 || total.SplitUnknownWh != 0 || total.SplitEstimated {
+		t.Fatalf("total = %+v; want 110 Wh printing and 200 Wh idle, nothing estimated", total)
+	}
+	// 40 Wh at 0.40, 150 Wh and 10 Wh at 0.20.
+	if total.IdleCost == nil || *total.IdleCost != 0.048 {
+		t.Fatalf("idle cost = %v, want 0.048", total.IdleCost)
+	}
+	// The same on a point and on the printer's row.
+	rep := reportOf(t, m, "day", "2026-11-19", "", "p1")
+	if p := rep.Points[21]; p.PrintWh != 60 || p.IdleWh != 40 || *p.IdleCost != 0.016 {
+		t.Fatalf("21:00 = %+v", p.energyFigures)
+	}
+	if p := rep.Printers[0]; p.PrintWh != 110 || p.IdleWh != 200 {
+		t.Fatalf("the printer's row = %+v", p.energyFigures)
+	}
+	// A record that was saved and read again says the same.
+	mustSave(t, m)
+	if again := reportOf(t, m, "day", "2026-11-19", "", "p1").Total; again.PrintWh != 110 || again.IdleWh != 200 || *again.IdleCost != 0.048 {
+		t.Fatalf("after a save: %+v", again)
+	}
+}
+
+func TestOldRowsAreSplitByThePrintRecords(t *testing.T) {
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{{Price: 0.3}} })
+	for _, minute := range []int{0, 15, 30} {
+		oldSlot(m, "p1", utc(11, 19, 12, minute), 90)
+	}
+	// Ten minutes into the first slot until ten minutes into the second.
+	queuePrint(m, "p1", printRecord("a.gcode", utc(11, 19, 12, 10), 15*time.Minute, 90))
+	// A slot that lies inside a print is all printing.
+	oldSlot(m, "p1", utc(11, 19, 15, 15), 70)
+	queuePrint(m, "p1", printRecord("b.gcode", utc(11, 19, 15, 0), time.Hour, 70))
+
+	rep := reportOf(t, m, "day", "2026-11-19", "", "p1")
+	// 5 of 15 minutes of 90 Wh, 10 of 15 minutes of 90 Wh, and 70 Wh.
+	if total := rep.Total; !total.SplitEstimated || total.PrintWh != 160 || total.IdleWh != 180 || total.SplitUnknownWh != 0 {
+		t.Fatalf("total = %+v; want 160 Wh printing, 180 Wh idle, estimated", total)
+	}
+	if p := rep.Points[15]; p.PrintWh != 70 || p.IdleWh != 0 || !p.SplitEstimated {
+		t.Fatalf("15:00 = %+v; want all of it printing", p.energyFigures)
+	}
+	if p := rep.Points[12]; p.PrintWh != 90 || p.IdleWh != 180 || *p.IdleCost != 0.054 {
+		t.Fatalf("12:00 = %+v", p.energyFigures)
+	}
+	// A period with rows of this build only is not marked.
+	slot(m, "p1", utc(11, 19, 18, 0), 5)
+	if p := reportOf(t, m, "day", "2026-11-19", "", "p1").Points[18]; p.SplitEstimated || p.IdleWh != 5 {
+		t.Fatalf("18:00 = %+v", p.energyFigures)
+	}
+}
+
+func TestAMissingPrintShareIsNeverReadAsIdle(t *testing.T) {
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{{Price: 0.3}} })
+	oldSlot(m, "p1", utc(11, 21, 8, 0), 100)
+	splitSlot(m, "p1", utc(11, 21, 9, 0), 50, 20)
+
+	// The summary reads no print, so it cannot work the share out.
+	sum, err := m.buildEnergySummary(map[string]string{"p1": "Printer"}, m.clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range map[string]energyFigures{"today": sum.Today, "this month": sum.ThisMonth, "the printer": sum.Printers[0].Today} {
+		if f.SplitUnknownWh != 100 || f.PrintWh != 20 || f.IdleWh != 30 || f.SplitEstimated || *f.IdleCost != 0.009 {
+			t.Errorf("%s = %+v; want 100 Wh not known, 20 printing, 30 idle", name, f)
+		}
+	}
+	// A row an older build began and this one went on with is not exact.
+	m.mu.Lock()
+	m.energy.pending[energyDay]["p1"][36].Kn = 400
+	m.mu.Unlock()
+	if sum, _ = m.buildEnergySummary(map[string]string{"p1": "Printer"}, m.clock()); sum.Today.SplitUnknownWh != 150 || sum.Today.IdleWh != 0 {
+		t.Fatalf("with a row begun by an older build: %+v", sum.Today)
+	}
+}
+
+func TestAnOldRowWithDroppedPrintsIsUnknown(t *testing.T) {
+	m := reportModule(t, "UTC")
+	oldSlot(m, "p1", utc(11, 19, 12, 0), 100)
+	oldSlot(m, "p2", utc(11, 19, 12, 0), 100)
+	writeEnergyFile(t, printsPath(m.energyDir(), "2026-11"), `{"v":1,"month":"2026-11","prints":{},"dropped":{"p1":3}}`)
+
+	rep := reportOf(t, m, "day", "2026-11-19", "", "p1", "p2")
+	for _, p := range rep.Printers {
+		switch p.DeviceID {
+		case "p1":
+			if p.SplitUnknownWh != 100 || p.IdleWh != 0 || p.SplitEstimated {
+				t.Errorf("the printer with dropped prints = %+v; want all of it not known", p.energyFigures)
+			}
+		case "p2":
+			if p.SplitUnknownWh != 0 || p.IdleWh != 100 || !p.SplitEstimated {
+				t.Errorf("the printer with every print = %+v; want all of it idle, estimated", p.energyFigures)
+			}
+		}
+	}
+	if !addsUp(rep.Total) || rep.Total.SplitUnknownWh != 100 {
+		t.Fatalf("total = %+v", rep.Total)
+	}
+}
+
+func TestARunningPrintCountsAsPrinting(t *testing.T) {
+	m := reportModule(t, "UTC")
+	oldSlot(m, "p1", utc(11, 21, 9, 30), 100)
+	oldSlot(m, "p1", utc(11, 21, 9, 45), 100)
+	m.mu.Lock()
+	m.usage["p1"] = &DeviceUsage{CurrentPrint: &PrintPowerRecord{Active: true, StartedAt: utc(11, 21, 9, 45)}}
+	m.mu.Unlock()
+
+	if total := reportOf(t, m, "day", "", "", "p1").Total; total.PrintWh != 100 || total.IdleWh != 100 || !total.SplitEstimated {
+		t.Fatalf("total = %+v; want the slot of the running print as printing", total)
+	}
+}
+
+func TestAPrintThatEndsAfterTheSpanCountsInIt(t *testing.T) {
+	m := reportModule(t, "UTC")
+	oldSlot(m, "p1", utc(11, 19, 23, 45), 100)
+	queuePrint(m, "p1", printRecord("night.gcode", utc(11, 19, 23, 30), time.Hour, 400))
+
+	rep := reportOf(t, m, "day", "2026-11-19", "", "p1")
+	if rep.PrintsTotal != 0 {
+		t.Fatalf("%d prints ended on the 19th, want none", rep.PrintsTotal)
+	}
+	if rep.Total.PrintWh != 100 || rep.Total.IdleWh != 0 || !rep.Total.SplitEstimated {
+		t.Fatalf("total = %+v; want the slot as printing", rep.Total)
+	}
+	// Also once the print is in its month file.
+	mustSave(t, m)
+	if total := reportOf(t, m, "day", "2026-11-19", "", "p1").Total; total.PrintWh != 100 {
+		t.Fatalf("after a save: %+v", total)
+	}
+}
+
+func TestTheSplitAddsUpToTheEnergy(t *testing.T) {
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{{Price: 0.3}} })
+	for i := range 40 {
+		at := utc(11, 19, 0, 0).Add(time.Duration(i) * 15 * time.Minute)
+		wh := 0.0004 + float64(i)*0.3337
+		switch i % 3 {
+		case 0:
+			splitSlot(m, "p1", at, wh, wh*0.4449)
+		case 1:
+			oldSlot(m, "p1", at, wh)
+		default:
+			oldSlot(m, "p2", at, wh)
+		}
+	}
+	queuePrint(m, "p1", printRecord("a.gcode", utc(11, 19, 2, 7), 3*time.Hour+11*time.Second, 1))
+	writeEnergyFile(t, printsPath(m.energyDir(), "2026-11"), `{"v":1,"month":"2026-11","prints":{},"dropped":{"p2":1}}`)
+
+	for _, span := range []string{"day", "week", "month"} {
+		rep := reportOf(t, m, span, "2026-11-19", "", "p1", "p2")
+		if !addsUp(rep.Total) || rep.Total.PrintWh == 0 || rep.Total.IdleWh == 0 || rep.Total.SplitUnknownWh == 0 {
+			t.Errorf("%s: total = %+v", span, rep.Total)
+		}
+		for _, p := range rep.Points {
+			if !addsUp(p.energyFigures) {
+				t.Errorf("%s: the point %s = %+v", span, p.Start, p.energyFigures)
+			}
+		}
+		for _, p := range rep.Printers {
+			if !addsUp(p.energyFigures) {
+				t.Errorf("%s: the printer %s = %+v", span, p.DeviceID, p.energyFigures)
+			}
+		}
+	}
+	if rep := reportOf(t, m, "day", "2026-11-20", "", "p1", "p2"); rep.Previous == nil || !addsUp(*rep.Previous) {
+		t.Fatalf("the day before = %+v", rep.Previous)
+	}
+}
+
+func TestNoPriceGivesNoIdleCost(t *testing.T) {
+	m := reportModule(t, "UTC")
+	splitSlot(m, "p1", utc(11, 19, 12, 0), 100, 40)
+	rep := reportOf(t, m, "day", "2026-11-19", "", "p1")
+	if rep.Total.IdleCost != nil || rep.Total.IdleWh != 60 {
+		t.Fatalf("total = %+v; want 60 Wh idle and no cost", rep.Total)
+	}
+	raw, err := json.Marshal(rep.Total)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"idle_cost":null`, `"print_wh":40`, `"idle_wh":60`, `"split_unknown_wh":0`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("the answer %s lacks %s", raw, want)
+		}
+	}
+	if strings.Contains(string(raw), "split_estimated") {
+		t.Errorf("the answer %s names split_estimated without an estimate", raw)
+	}
+}
+
+func TestThePreviousSpanIsNotEstimated(t *testing.T) {
+	m := reportModule(t, "UTC")
+	oldSlot(m, "p1", utc(11, 20, 12, 0), 100)
+	queuePrint(m, "p1", printRecord("a.gcode", utc(11, 20, 12, 0), 15*time.Minute, 100))
+	splitSlot(m, "p1", utc(11, 20, 13, 0), 50, 30)
+
+	rep := reportOf(t, m, "day", "", "", "p1")
+	if rep.Previous == nil {
+		t.Fatal("no period before")
+	}
+	if p := *rep.Previous; p.SplitUnknownWh != 100 || p.SplitEstimated || p.PrintWh != 30 || p.IdleWh != 20 {
+		t.Fatalf("the period before = %+v; want the old row as not known and the new one split", p)
+	}
+	// The same day as the span itself is worked out.
+	if total := reportOf(t, m, "day", "2026-11-20", "", "p1").Total; total.PrintWh != 130 || !total.SplitEstimated || total.SplitUnknownWh != 0 {
+		t.Fatalf("the day itself = %+v", total)
+	}
+}
+
+// --- Files ---
+
+func filePrint(file, outcome string, started time.Time, wh float64) PrintPowerRecord {
+	rec := printRecord(file, started, 10*time.Minute, wh)
+	rec.Outcome = outcome
+	return rec
+}
+
+func unmeasured(rec PrintPowerRecord) PrintPowerRecord {
+	rec.EnergyWh, rec.MeteredSec = 0, 0
+	return rec
+}
+
+func fileNamed(t *testing.T, rep energyReport, name string) energyFile {
+	t.Helper()
+	for _, f := range rep.Files {
+		if f.FileName == name {
+			return f
+		}
+	}
+	t.Fatalf("no file %q in %+v", name, rep.Files)
+	return energyFile{}
+}
+
+func TestFilesAreGroupedByName(t *testing.T) {
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{{Price: 0.5}} })
+	at := utc(11, 20, 8, 0)
+	queuePrint(m, "p1", filePrint("a.gcode", "finished", at, 100))
+	queuePrint(m, "p2", filePrint("a.gcode", "finished", at, 300))
+	queuePrint(m, "p1", filePrint("A.gcode", "finished", at.Add(time.Hour), 1000))
+	queuePrint(m, "p1", filePrint("Active Print", "finished", at.Add(2*time.Hour), 10))
+	queuePrint(m, "p1", filePrint("", "finished", at.Add(3*time.Hour), 20))
+
+	rep := reportOf(t, m, "month", "", "", "p1", "p2")
+	if rep.FilesTotal != 3 || len(rep.Files) != 3 {
+		t.Fatalf("%d files of %d: %+v", len(rep.Files), rep.FilesTotal, rep.Files)
+	}
+	if rep.Files[0].FileName != "A.gcode" || rep.Files[1].FileName != "a.gcode" || rep.Files[2].FileName != "" {
+		t.Fatalf("order = %+v; want most energy first", rep.Files)
+	}
+	if f := fileNamed(t, rep, "a.gcode"); f.Prints != 2 || f.Measured != 2 || f.EnergyWh != 400 || *f.Cost != 0.2 || *f.AvgWh != 200 || *f.AvgCost != 0.1 {
+		t.Fatalf("a.gcode on two printers = %+v", f)
+	}
+	if f := fileNamed(t, rep, ""); f.Prints != 2 || f.EnergyWh != 30 {
+		t.Fatalf("the prints with no name = %+v", f)
+	}
+	// Equal energy: more prints first, then by name.
+	queuePrint(m, "p2", filePrint("z.gcode", "finished", at.Add(4*time.Hour), 15))
+	queuePrint(m, "p2", filePrint("z.gcode", "finished", at.Add(5*time.Hour), 15))
+	queuePrint(m, "p2", filePrint("b.gcode", "finished", at.Add(6*time.Hour), 30))
+	rep = reportOf(t, m, "month", "", "", "p1", "p2")
+	if got := []string{rep.Files[2].FileName, rep.Files[3].FileName, rep.Files[4].FileName}; !reflect.DeepEqual(got, []string{"", "z.gcode", "b.gcode"}) {
+		t.Fatalf("files with 30 Wh each are ordered %q", got)
+	}
+	// With no price there is no cost.
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = nil })
+	if f := fileNamed(t, reportOf(t, m, "month", "", "", "p1", "p2"), "a.gcode"); f.Cost != nil || f.AvgCost != nil || *f.AvgWh != 200 {
+		t.Fatalf("with no price: %+v", f)
+	}
+}
+
+func TestAFileAverageCountsFinishedMeasuredPrintsOnly(t *testing.T) {
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{{Price: 0.5}} })
+	at := utc(11, 20, 8, 0)
+	queuePrint(m, "p1", filePrint("a.gcode", "finished", at, 100))
+	queuePrint(m, "p1", filePrint("a.gcode", "FINISHED", at.Add(time.Hour), 200))
+	queuePrint(m, "p1", filePrint("a.gcode", "cancelled", at.Add(2*time.Hour), 50))
+	queuePrint(m, "p1", unmeasured(filePrint("a.gcode", "finished", at.Add(3*time.Hour), 0)))
+	queuePrint(m, "p1", filePrint("b.gcode", "failed", at.Add(4*time.Hour), 10))
+
+	rep := reportOf(t, m, "month", "", "", "p1")
+	f := fileNamed(t, rep, "a.gcode")
+	if f.Prints != 4 || f.NotFinished != 1 || f.Measured != 3 || f.EnergyWh != 350 || *f.Cost != 0.175 {
+		t.Fatalf("a.gcode = %+v", f)
+	}
+	if f.AvgWh == nil || *f.AvgWh != 150 || *f.AvgCost != 0.075 {
+		t.Fatalf("a.gcode averages %v Wh, want 150 over the two finished prints with a reading", f.AvgWh)
+	}
+	// A file that never finished has energy and no average.
+	if f = fileNamed(t, rep, "b.gcode"); f.EnergyWh != 10 || f.AvgWh != nil || f.AvgCost != nil || f.NotFinished != 1 {
+		t.Fatalf("b.gcode = %+v", f)
+	}
+}
+
+func TestAnUnmeasuredFileHasNoEnergy(t *testing.T) {
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{{Price: 0.5}} })
+	queuePrint(m, "p1", unmeasured(filePrint("a.gcode", "finished", utc(11, 20, 8, 0), 0)))
+
+	f := fileNamed(t, reportOf(t, m, "month", "", "", "p1"), "a.gcode")
+	if f.Prints != 1 || f.Measured != 0 || f.EnergyWh != 0 || f.AvgWh != nil || f.AvgCost != nil {
+		t.Fatalf("a file with no reading = %+v", f)
+	}
+	rows := csvOf(t, exportOf(t, m, energyQuery{span: "month", visible: map[string]string{"p1": "Printer"}}, "files"))
+	if want := []string{"a.gcode", "1", "0", "0", "", "", "", "", ""}; len(rows) != 2 || !reflect.DeepEqual(rows[1], want) {
+		t.Fatalf("rows = %q\nwant  %q", rows, want)
+	}
+}
+
+func TestAnInterruptedPrintCountsAsNotFinished(t *testing.T) {
+	m := reportModule(t, "UTC")
+	at := utc(11, 20, 8, 0)
+	for i, outcome := range []string{"interrupted", "FAILED", "Cancelled", "unknown", "", "finished"} {
+		queuePrint(m, "p1", filePrint("a.gcode", outcome, at.Add(time.Duration(i)*time.Hour), 10))
+	}
+	if f := fileNamed(t, reportOf(t, m, "month", "", "", "p1"), "a.gcode"); f.Prints != 6 || f.NotFinished != 3 || *f.AvgWh != 10 {
+		t.Fatalf("a.gcode = %+v; want 3 of 6 not finished", f)
+	}
+}
+
+func TestTheFileListIsCappedAndCounted(t *testing.T) {
+	m := reportModule(t, "UTC")
+	first := utc(11, 2, 0, 0)
+	for i := range 201 {
+		queuePrint(m, "p1", printRecord(fmt.Sprintf("part-%03d.gcode", i), first.Add(time.Duration(i)*time.Hour), 30*time.Minute, float64(1000-i)))
+	}
+	rep := reportOf(t, m, "month", "", "", "p1")
+	if len(rep.Files) != reportFileLimit || rep.FilesTotal != 201 {
+		t.Fatalf("%d files shown of %d", len(rep.Files), rep.FilesTotal)
+	}
+	if rep.Files[0].FileName != "part-000.gcode" || rep.Files[199].FileName != "part-199.gcode" {
+		t.Fatalf("the first is %s and the last shown %s", rep.Files[0].FileName, rep.Files[199].FileName)
+	}
+	// The CSV has them all.
+	q := energyQuery{span: "month", visible: map[string]string{"p1": "Printer p1"}}
+	if rows := strings.Count(exportOf(t, m, q, "files"), "\r\n"); rows != 202 {
+		t.Fatalf("the CSV has %d lines, want the header and 201 files", rows)
+	}
+	// With no print the list is empty, not null.
+	if raw, _ := json.Marshal(reportOf(t, m, "day", "2026-11-01", "", "p1")); !strings.Contains(string(raw), `"files":[]`) {
+		t.Fatalf("a period with no print answers %s", raw)
+	}
+}
+
+func TestFilesFollowThePrinterFilter(t *testing.T) {
+	m := twoPrinters(t)
+	if rep := reportOf(t, m, "month", "", "", "p1", "p2"); rep.FilesTotal != 2 {
+		t.Fatalf("%d files for both printers", rep.FilesTotal)
+	}
+	rep := reportOf(t, m, "month", "", "p1", "p1", "p2")
+	if rep.FilesTotal != 1 || rep.Files[0].FileName != "one.gcode" || rep.Files[0].EnergyWh != 40 {
+		t.Fatalf("narrowed to p1: %+v", rep.Files)
+	}
+	// A printer the caller may not see adds no file.
+	if rep = reportOf(t, m, "month", "", "", "p1"); rep.FilesTotal != 1 || rep.Files[0].FileName != "one.gcode" {
+		t.Fatalf("for a caller who sees p1: %+v", rep.Files)
+	}
+	csv := exportOf(t, m, energyQuery{span: "month", device: "p2", visible: map[string]string{"p1": "One", "p2": "Two"}}, "files")
+	if !strings.Contains(csv, "two.gcode") || strings.Contains(csv, "one.gcode") {
+		t.Fatalf("the CSV narrowed to p2:\n%s", csv)
+	}
+}
+
+func TestFilesCSVColumnsAndGuard(t *testing.T) {
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{{Price: 0.5}} })
+	at := utc(11, 20, 8, 0)
+	queuePrint(m, "p1", filePrint("=cmd()", "finished", at, 1500))
+	queuePrint(m, "p1", filePrint("=cmd()", "failed", at.Add(time.Hour), 500))
+	queuePrint(m, "p1", filePrint(`bracket "v2", final.gcode`, "cancelled", at.Add(2*time.Hour), 100))
+
+	d, err := m.collectEnergy(energyQuery{span: "month", visible: map[string]string{"p1": "Printer"}, now: m.clock()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := d.export("files", 0)
+	if part.FileName != "power-files-month-2026-11-01.csv" || part.NextOffset != 0 {
+		t.Fatalf("export = %q next %d", part.FileName, part.NextOffset)
+	}
+	rows := csvOf(t, part.CSV)
+	if !reflect.DeepEqual(rows[0], strings.Split("file,prints,not_finished,measured_prints,energy_kwh,cost,currency,average_energy_kwh,average_cost", ",")) {
+		t.Fatalf("header = %v", rows[0])
+	}
+	if want := []string{"'=cmd()", "2", "1", "2", "2.0000", "1.0000", "EUR", "1.5000", "0.7500"}; !reflect.DeepEqual(rows[1], want) {
+		t.Fatalf("row = %q\nwant  %q", rows[1], want)
+	}
+	if want := []string{`bracket "v2", final.gcode`, "1", "1", "1", "0.1000", "0.0500", "EUR", "", ""}; !reflect.DeepEqual(rows[2], want) {
+		t.Fatalf("row = %q\nwant  %q", rows[2], want)
+	}
+	// With no price the cost cells are empty.
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = nil })
+	rows = csvOf(t, exportOf(t, m, energyQuery{span: "month", visible: map[string]string{"p1": "Printer"}}, "files"))
+	if want := []string{"'=cmd()", "2", "1", "2", "2.0000", "", "", "1.5000", ""}; !reflect.DeepEqual(rows[1], want) {
+		t.Fatalf("with no price: %q\nwant  %q", rows[1], want)
+	}
+}
+
+// --- The summary ---
+
+func summaryOf(t *testing.T, m *module, visible ...string) energySummary {
+	t.Helper()
+	seen := make(map[string]string, len(visible))
+	for _, id := range visible {
+		seen[id] = "Printer " + id
+	}
+	sum, err := m.buildEnergySummary(seen, m.clock())
+	if err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	return sum
+}
+
+func TestTheSummaryHoldsTodayAndTheMonth(t *testing.T) {
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{nightPrice(22, 6)} })
+	slot(m, "p1", utc(11, 21, 8, 0), 100)
+	slot(m, "p1", utc(11, 21, 0, 15), 30) // night
+	slot(m, "p1", utc(11, 3, 12, 0), 1000)
+	slot(m, "p2", utc(11, 21, 9, 0), 70)
+	slot(m, "p2", utc(11, 20, 23, 45), 500)
+	slot(m, "p3", utc(11, 21, 9, 0), 9000)
+	slot(m, "p1", utc(10, 31, 23, 45), 4000) // the month before
+
+	sum := summaryOf(t, m, "p2", "p1")
+	month := reportOf(t, m, "month", "", "", "p1", "p2").Total
+	day := reportOf(t, m, "day", "", "", "p1", "p2").Total
+	if sum.ThisMonth.EnergyWh != 1700 || sum.ThisMonth.EnergyWh != month.EnergyWh || *sum.ThisMonth.Cost != *month.Cost || sum.ThisMonth.NightWh != month.NightWh {
+		t.Fatalf("this month = %+v, the report says %+v", sum.ThisMonth, month)
+	}
+	if sum.Today.EnergyWh != 200 || sum.Today.EnergyWh != day.EnergyWh || *sum.Today.Cost != *day.Cost || sum.Today.ObservedSec != day.ObservedSec {
+		t.Fatalf("today = %+v, the report says %+v", sum.Today, day)
+	}
+	if sum.Day != "2026-11-21" || sum.Month != "2026-11" || sum.Currency != "EUR" || !sum.PriceSet || !sum.Recording || sum.PriceChanged {
+		t.Fatalf("summary = %+v", sum)
+	}
+	if len(sum.Printers) != 2 || sum.Printers[0].DeviceID != "p1" || sum.Printers[1].DeviceID != "p2" {
+		t.Fatalf("printers = %+v; want p1 and p2 by id", sum.Printers)
+	}
+	if p := sum.Printers[0]; p.Today.EnergyWh != 130 || p.ThisMonth.EnergyWh != 1130 || *p.Today.Cost != 0.046 {
+		t.Fatalf("p1 = %+v", p)
+	}
+	if p := sum.Printers[1]; p.Today.EnergyWh != 70 || p.ThisMonth.EnergyWh != 570 {
+		t.Fatalf("p2 = %+v", p)
+	}
+	// A printer with no record today is listed with its month.
+	if sum = summaryOf(t, m); len(sum.Printers) != 0 || sum.Printers == nil || sum.ThisMonth.EnergyWh != 0 {
+		t.Fatalf("for a caller who sees no printer: %+v", sum)
+	}
+	// A second price in the month is told.
+	changeEnergy(m, func(s *EnergySettings) {
+		s.Tariffs = append(s.Tariffs, Tariff{From: utc(11, 10, 0, 0).Unix(), Price: 1})
+	})
+	if sum = summaryOf(t, m, "p1"); !sum.PriceChanged || *sum.PriceNow != 1 {
+		t.Fatalf("with a second price: changed %v, now %v", sum.PriceChanged, sum.PriceNow)
+	}
+}
+
+func TestTheSummaryFollowsTheSiteZone(t *testing.T) {
+	// 10:07 UTC on the 21st is 23:07 on the 21st in Auckland.
+	m := reportModule(t, "Pacific/Auckland")
+	slot(m, "p1", utc(11, 20, 11, 30), 100) // 00:30 on the 21st
+	slot(m, "p1", utc(11, 20, 10, 30), 20)  // 23:30 on the 20th
+	slot(m, "p1", utc(10, 31, 11, 30), 300) // 00:30 on 1 November
+	slot(m, "p1", utc(10, 31, 10, 30), 7)   // 23:30 on 31 October
+
+	sum := summaryOf(t, m, "p1")
+	if sum.Day != "2026-11-21" || sum.Month != "2026-11" || sum.Today.EnergyWh != 100 || sum.ThisMonth.EnergyWh != 420 {
+		t.Fatalf("in Auckland: day %s, month %s, today %v, this month %v", sum.Day, sum.Month, sum.Today.EnergyWh, sum.ThisMonth.EnergyWh)
+	}
+	// Four hours later it is the 22nd there, and still the 21st in UTC.
+	m.now = func() time.Time { return energyStart.Add(4 * time.Hour) }
+	slot(m, "p1", utc(11, 21, 12, 0), 5)
+	if sum = summaryOf(t, m, "p1"); sum.Day != "2026-11-22" || sum.Today.EnergyWh != 5 || sum.ThisMonth.EnergyWh != 425 {
+		t.Fatalf("after midnight in Auckland: day %s, today %v, this month %v", sum.Day, sum.Today.EnergyWh, sum.ThisMonth.EnergyWh)
+	}
+}
+
+func TestTheSummaryHasNoCostWithoutAPrice(t *testing.T) {
+	m := reportModule(t, "UTC")
+	slot(m, "p1", utc(11, 21, 8, 0), 100)
+	sum := summaryOf(t, m, "p1")
+	if sum.PriceSet || sum.PriceNow != nil || sum.NightNow || sum.Today.Cost != nil || sum.ThisMonth.Cost != nil || sum.Printers[0].Today.Cost != nil || sum.Today.EnergyWh != 100 {
+		t.Fatalf("with no price: %+v", sum)
+	}
+	raw, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"price_now":null`, `"price_set":false`, `"cost":null`, `"printers":[{"device_id":"p1"`, `"recording":true`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("the answer %s lacks %s", raw, want)
+		}
+	}
+	// With no data directory nothing is recorded, and the answer says so.
+	bare, _ := clockedModule(energyStart)
+	if sum, err = bare.buildEnergySummary(nil, energyStart); err != nil || sum.Recording || sum.Printers == nil {
+		t.Fatalf("with no data directory: %+v, %v", sum, err)
+	}
+}
+
+func TestTheSummaryPriceNowIsTheNightPriceAtNight(t *testing.T) {
+	m := reportModule(t, "Europe/Prague")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{nightPrice(22, 6)} })
+	// 10:07 UTC is 11:07 in Prague.
+	if sum := summaryOf(t, m); sum.PriceNow == nil || *sum.PriceNow != 0.4 || sum.NightNow {
+		t.Fatalf("by day: price %v, night %v", sum.PriceNow, sum.NightNow)
+	}
+	// 21:07 UTC is 22:07 in Prague.
+	m.now = func() time.Time { return energyStart.Add(11 * time.Hour) }
+	if sum := summaryOf(t, m); sum.PriceNow == nil || *sum.PriceNow != 0.2 || !sum.NightNow {
+		t.Fatalf("at night: price %v, night %v", sum.PriceNow, sum.NightNow)
+	}
+}
+
+func TestTheSummaryReadsNoPrintAndNoEarlierMonth(t *testing.T) {
+	m := reportModule(t, "UTC")
+	slot(m, "p1", utc(11, 20, 12, 0), 100)
+	slot(m, "p1", utc(10, 20, 12, 0), 4000)
+	mustSave(t, m)
+	m.loadEnergy() // an empty cache, as after a start
+	changeEnergy(m, func(s *EnergySettings) { s.TimeZone = "UTC" })
+	damaged := printsPath(m.energyDir(), "2026-11")
+	writeEnergyFile(t, damaged, `{"v":1,"prints":`)
+
+	sum := summaryOf(t, m, "p1")
+	if sum.ThisMonth.EnergyWh != 100 || sum.Today.EnergyWh != 0 {
+		t.Fatalf("summary = %+v", sum)
+	}
+	if !exists(damaged) {
+		t.Fatal("the summary read the prints file and set it aside")
+	}
+	if days := cachedDays(m); days["2026-10-20"] || !days["2026-11-20"] {
+		t.Fatalf("the summary read the days %v; want November only", days)
+	}
+}
+
+func TestAPositiveCostIsNeverRoundedToZero(t *testing.T) {
+	for v, want := range map[float64]float64{0: 0, 0.00001: 0.0001, 0.00005: 0.0001, 0.00012: 0.0001, 1.23456: 1.2346, -0.00001: 0} {
+		if got := roundCost(v); got != want {
+			t.Errorf("roundCost(%v) = %v, want %v", v, got, want)
+		}
+	}
+	m := reportModule(t, "UTC")
+	changeEnergy(m, func(s *EnergySettings) { s.Tariffs = []Tariff{{Price: 0.3}} })
+	slot(m, "p1", utc(11, 21, 8, 0), 0.01)
+	slot(m, "p2", utc(11, 21, 8, 0), 0)
+	queuePrint(m, "p1", printRecord("tiny.gcode", utc(11, 21, 8, 0), 15*time.Minute, 0.01))
+
+	rep := reportOf(t, m, "day", "", "", "p1", "p2")
+	if *rep.Total.Cost != 0.0001 || *rep.Total.IdleCost != 0.0001 || *rep.Prints[0].Cost != 0.0001 || *rep.PrintsCost != 0.0001 || *rep.Files[0].Cost != 0.0001 {
+		t.Fatalf("a tiny amount: total %v, idle %v, print %v, prints %v, file %v", *rep.Total.Cost, *rep.Total.IdleCost, *rep.Prints[0].Cost, *rep.PrintsCost, *rep.Files[0].Cost)
+	}
+	// A plug that used nothing costs nothing.
+	for _, p := range rep.Printers {
+		if p.DeviceID == "p2" && *p.Cost != 0 {
+			t.Fatalf("no energy costs %v", *p.Cost)
+		}
+	}
+	if sum := summaryOf(t, m, "p1"); *sum.Today.Cost != 0.0001 {
+		t.Fatalf("the summary says %v", *sum.Today.Cost)
 	}
 }

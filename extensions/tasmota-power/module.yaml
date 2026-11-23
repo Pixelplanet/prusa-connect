@@ -3,7 +3,7 @@ title: Connect Power Control
 summary: Control and monitor smart plugs (Tasmota, Shelly Gen1/Gen2+, Zigbee2MQTT, ESPHome, OpenBeken, Generic MQTT, and Home Assistant) for printers via MQTT, Direct HTTP, or REST, with active-print power-off protection and auto-off after print.
 codeowner: Pixelplanet
 kind: sink
-version: 0.5.8
+version: 0.5.9
 license: MIT
 contract_major: 1
 openapi: openapi.json
@@ -25,6 +25,13 @@ checks:
   - operate
   - operate_resource
   - configure_resource
+
+# What the module tells the server's event stream, for the operator's own
+# webhook or MQTT sink. The module itself sends nothing anywhere.
+events:
+  auto_off_done: auto_off.done
+  auto_off_failed: auto_off.failed
+  plug_lost: plug.lost
 
 needs:
   data: true

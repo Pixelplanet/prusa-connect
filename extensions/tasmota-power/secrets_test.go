@@ -7,9 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // managerModule is a module of a person who may configure it, with s saved.
@@ -211,5 +214,133 @@ func TestSavedPlugPasswordIsNotSentToAnotherAddress(t *testing.T) {
 	}
 	if got, _ := m.getConfig(ctx, "p"); got.HTTPHost != "127.0.0.2:9" || got.HTTPPassword != "" {
 		t.Fatalf("host %q, password set: %v", got.HTTPHost, got.HTTPPassword != "")
+	}
+}
+
+// --- The plug's password and the error text ---
+
+// namesPassword reports what of a Tasmota request's address a text still
+// holds: the password, or the part of the address that carries it.
+func namesPassword(text, password string) string {
+	for _, part := range []string{password, url.QueryEscape(password), "password=", "/cm?"} {
+		if strings.Contains(text, part) {
+			return part
+		}
+	}
+	return ""
+}
+
+func TestAnUnreachableTasmotaPlugDoesNotNameItsPassword(t *testing.T) {
+	m := newModule(nil)
+	// Nothing listens on port 1.
+	cfg := normalizeDeviceConfig(DeviceConfig{Driver: DriverTasmotaHTTP, HTTPHost: "127.0.0.1:1", HTTPPassword: "hunter2 & more"})
+
+	err := m.pollHTTPPlug(t.Context(), cfg)
+	if err == nil {
+		t.Fatal("a plug nothing listens for answered")
+	}
+	if part := namesPassword(err.Error(), cfg.HTTPPassword); part != "" {
+		t.Fatalf("the error names %q: %v", part, err)
+	}
+
+	plug := plugOf(m, cfg)
+	if plug == nil || plug.LastError == "" {
+		t.Fatalf("the plug keeps no error: %+v", plug)
+	}
+	if part := namesPassword(plug.LastError, cfg.HTTPPassword); part != "" {
+		t.Fatalf("the plug's last error names %q: %s", part, plug.LastError)
+	}
+}
+
+func TestATimedOutTasmotaPlugDoesNotNameItsPassword(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	// The handler is let go before the server waits for it.
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	m := newModule(nil)
+	m.httpClient = &http.Client{Timeout: 100 * time.Millisecond}
+	cfg := normalizeDeviceConfig(DeviceConfig{Driver: DriverTasmotaHTTP, HTTPHost: srv.URL, HTTPPassword: "hunter2pw"})
+
+	err := m.switchHTTPPlugVerified(t.Context(), cfg, 1, false)
+	if err == nil {
+		t.Fatal("a plug that does not answer was switched")
+	}
+	if part := namesPassword(err.Error(), cfg.HTTPPassword); part != "" {
+		t.Fatalf("the error names %q: %v", part, err)
+	}
+	if strings.Contains(err.Error(), strings.TrimPrefix(srv.URL, "http://")) {
+		t.Fatalf("the error names the address: %v", err)
+	}
+}
+
+func TestWithoutURL(t *testing.T) {
+	inner := errors.New("connection refused")
+	wrapped := &url.Error{Op: "Get", URL: "http://plug.lan/cm?user=admin&password=pw&cmnd=Status+0", Err: inner}
+
+	if got := withoutURL(wrapped); got != inner {
+		t.Fatalf("withoutURL = %v, want the inner error", got)
+	}
+	if got := withoutURL(fmt.Errorf("read the plug: %w", wrapped)); got != inner {
+		t.Fatalf("a wrapped error gave %v, want the inner error", got)
+	}
+	if got := withoutURL(inner); got != inner {
+		t.Fatalf("an error with no address became %v", got)
+	}
+	if withoutURL(nil) != nil {
+		t.Fatal("no error became one")
+	}
+	empty := &url.Error{Op: "Get", URL: "http://plug.lan/"}
+	if got := withoutURL(empty); got != error(empty) {
+		t.Fatalf("an error with no cause became %v", got)
+	}
+}
+
+func TestScrubWith(t *testing.T) {
+	secrets := []string{"s3cret/pw", "tok+en", "ab"}
+	hosts := []string{"printer-plug.lan", "broker.example.org", "ha"}
+
+	for _, tc := range []struct{ name, in, want string }{
+		{"clean text", "plug did not confirm state change within 2.5s", "plug did not confirm state change within 2.5s"},
+		{"a URL with a query", `Get "http://192.168.1.50/cm?cmnd=Status+0&password=x": connection refused`, `Get "[address]": connection refused`},
+		{"IPv4 with a port", "dial tcp 192.168.1.50:80: connect: connection refused", "dial tcp [address]: connect: connection refused"},
+		{"bracketed IPv6", "dial tcp [fe80::1%eth0]:1883: i/o timeout", "dial tcp [address]: i/o timeout"},
+		{"a known host", "dial tcp: lookup Printer-Plug.lan: no such host", "dial tcp: lookup [address]: no such host"},
+		{"a known secret", "refused the password s3cret/pw", "refused the password [secret]"},
+		{"a secret as a query writes it", "bad request s3cret%2Fpw and tok%2Ben", "bad request [secret] and [secret]"},
+		{"credentials in a query", "need password=x&user=y to go on", "need password=[secret]&user=[secret] to go on"},
+		{"a hardware address", "device AA:BB:CC:DD:EE:FF is gone", "device [address] is gone"},
+		{"more than one line", "first\r\nsecond\nthird", "first second third"},
+		{"a short host the resolver names", "dial tcp: lookup p1 on 192.168.1.1:53: no such host", "dial tcp: lookup [address] on [address]: no such host"},
+		{"a short host with nothing after it", "dial tcp: lookup ha: i/o timeout", "dial tcp: lookup [address]: i/o timeout"},
+		{"the names of a certificate", "tls: failed to verify certificate: x509: certificate is valid for nas.home.example, *.home.example, not mqtt.lan", "tls: failed to verify certificate: x509: certificate is valid for [address]"},
+		{"a certificate with one name", "x509: certificate is valid for nas.home.example, not broker.example.org", "x509: certificate is valid for [address]"},
+		{"a short secret is left", "ab is a word", "ab is a word"},
+	} {
+		if got := scrubWith(tc.in, secrets, hosts); got != tc.want {
+			t.Errorf("%s: scrubWith(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+
+	long := scrubWith(strings.Repeat("é", 250), nil, nil)
+	if len(long) > maxScrubbedBytes || len(long) < maxScrubbedBytes-1 || !utf8.ValidString(long) {
+		t.Errorf("a long text was cut to %d bytes, valid: %v", len(long), utf8.ValidString(long))
+	}
+	if got := scrubWith(strings.Repeat("x", 500), nil, nil); len(got) != maxScrubbedBytes {
+		t.Errorf("500 characters were cut to %d", len(got))
+	}
+}
+
+// The filter of a module knows its own secrets and addresses.
+func TestTheFilterKnowsTheSavedSecretsAndAddresses(t *testing.T) {
+	m := newModule(nil)
+	s := normalizeSettings(Settings{MQTTHost: "broker.lan", MQTTPassword: "brokerpw", HAURL: "http://hass.lan:8123", HAToken: "longlivedtoken"})
+	m.held.Store(&s)
+	m.configs["p"] = normalizeDeviceConfig(DeviceConfig{Driver: DriverTasmotaHTTP, HTTPHost: "plug-7.lan", HTTPPassword: "plugpw"})
+
+	got := m.scrubText("plug-7.lan said plugpw, broker.lan said brokerpw, hass.lan:8123 said longlivedtoken")
+	if got != "[address] said [secret], [address] said [secret], [address] said [secret]" {
+		t.Fatalf("scrubText = %q", got)
 	}
 }
