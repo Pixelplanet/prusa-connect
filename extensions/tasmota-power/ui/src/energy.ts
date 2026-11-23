@@ -234,6 +234,55 @@ export const browserZone = (): string => {
   }
 };
 
+/** How far `zone` is ahead of UTC now, as "UTC+01:00"; '' when unknown. */
+const zoneOffset = (zone: string): string => {
+  try {
+    const part = new Intl.DateTimeFormat('en', {
+      timeZone: zone,
+      timeZoneName: 'longOffset',
+    })
+      .formatToParts(new Date())
+      .find((entry) => entry.type === 'timeZoneName');
+    const text = (part?.value ?? '').replace('GMT', 'UTC');
+
+    return text === 'UTC' ? 'UTC+00:00' : text;
+  } catch {
+    return '';
+  }
+};
+
+/** One time zone a person can pick: its name and how it reads in the list. */
+export interface ZoneItem {
+  value: string;
+  label: string;
+}
+
+/**
+ * Every time zone this browser knows, with UTC, each named with its offset
+ * now: "Europe/Prague (UTC+01:00)". `also` are names that must be in the list
+ * whatever the browser knows, such as the saved zone. Empty when the browser
+ * cannot list its zones; the caller then lets a person type the name.
+ */
+export const zoneItems = (also: readonly string[]): ZoneItem[] => {
+  let known: string[];
+  try {
+    known = Intl.supportedValuesOf('timeZone');
+  } catch {
+    return [];
+  }
+  const names = new Set(['UTC', ...known]);
+  for (const name of also) if (name !== '') names.add(name);
+
+  return [...names]
+    .sort((a, b) => a.localeCompare(b, 'en'))
+    .map((value) => {
+      const offset = zoneOffset(value);
+      const name = value.replaceAll('_', ' ');
+
+      return { value, label: offset === '' ? name : `${name} (${offset})` };
+    });
+};
+
 /** How far this browser's clock is ahead of UTC now, in seconds. */
 export const browserOffsetSec = (): number =>
   -new Date().getTimezoneOffset() * 60;
@@ -276,4 +325,63 @@ export const downloadCsv = async (
     new Blob(['\uFEFF', ...parts], { type: 'text/csv;charset=utf-8' }),
     first.file_name,
   );
+};
+
+const NO_FIGURES: EnergyFigures = {
+  energy_wh: 0,
+  night_wh: 0,
+  cost: null,
+  observed_sec: 0,
+  on_sec: 0,
+  metered_sec: 0,
+};
+
+/** Several figures as one. The cost is null when no part has a cost. */
+export const sumFigures = (list: readonly EnergyFigures[]): EnergyFigures =>
+  list.reduce<EnergyFigures>(
+    (sum, one) => ({
+      energy_wh: sum.energy_wh + one.energy_wh,
+      night_wh: sum.night_wh + one.night_wh,
+      cost: one.cost === null ? sum.cost : (sum.cost ?? 0) + one.cost,
+      observed_sec: sum.observed_sec + one.observed_sec,
+      on_sec: sum.on_sec + one.on_sec,
+      metered_sec: sum.metered_sec + one.metered_sec,
+    }),
+    NO_FIGURES,
+  );
+
+const DAY_MS = 86_400_000;
+/** The least of a period that must have run before its course is told. */
+const COURSE_AFTER_MS = { month: 3 * DAY_MS, year: 30 * DAY_MS } as const;
+
+/**
+ * What the running month or year is on course for, as a factor on its total
+ * so far: the whole period over the part that has run. A period that started
+ * before the first record runs from that record. Undefined for a day, a
+ * week, a period that is over, and one too young to tell.
+ */
+export const courseOf = (
+  report: EnergyReport,
+  now: number,
+): number | undefined => {
+  if (report.span !== 'month' && report.span !== 'year') return undefined;
+  if (report.next_at !== '' || !hasFigure(factOf(report.total))) {
+    return undefined;
+  }
+  const from = Date.parse(report.from);
+  const to = Date.parse(report.to);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return undefined;
+  // The first day of record at the site's midnight.
+  const first =
+    report.earliest === ''
+      ? from
+      : siteDate(report.earliest).getTime() - report.utc_offset_sec * 1000;
+  const start = Math.max(from, Number.isFinite(first) ? first : from);
+  const elapsed = now - start;
+  const whole = to - start;
+  if (elapsed < COURSE_AFTER_MS[report.span] || elapsed >= whole) {
+    return undefined;
+  }
+
+  return whole / elapsed;
 };

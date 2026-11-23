@@ -5,9 +5,17 @@
   choice is kept. "Energy" is what the printers used and cost over time. It
   is drawn only while it is chosen, and it also opens when no plug is set up
   or the plugs cannot be read.
+
+  "Now" also says what today and this month used and cost. Those figures come
+  from the store's summary, which is read once a minute and not with the
+  five-second poll. A link from another screen can name the view to open in
+  the address of the page; that is not kept as the person's own choice.
 -->
 <script lang="ts">
   import {
+    Alert,
+    AlertDescription,
+    AlertTitle,
     Badge,
     Button,
     Card,
@@ -34,19 +42,29 @@
   import { printerHref } from '@prusa/connect-ui/shell';
   import { onMount } from 'svelte';
 
+  import AllOff from './all-off.svelte';
+  import type { EnergyFigures } from './api';
+  import { factOf, factText, hasFigure } from './energy';
   import EnergyPane from './energy-pane.svelte';
   import FaultNote from './fault-note.svelte';
-  import { formatEnergy, formatSpan, formatWatts } from './format';
+  import {
+    formatCost,
+    formatCountdown,
+    formatEnergy,
+    formatSpan,
+    formatWatts,
+  } from './format';
   import { heldHost } from './host';
   import LinkButton from './link-button.svelte';
-  import { settingsTabHref } from './links';
+  import { askedInAddress, PANE_PARAM, settingsTabHref } from './links';
   import PlugBadge from './plug-badge.svelte';
   import PlugCard from './plug-card.svelte';
   import { artworkOf, plugLineOf } from './plug-line';
   import { plugStateOf, wattsNow } from './plug-state';
   import PowerButtons from './power-buttons.svelte';
   import { powerFor } from './power.svelte';
-  import { type PlugListRow, summaryOf } from './summary';
+  import { tripped } from './signal';
+  import { type AllOffResult, type PlugListRow, summaryOf } from './summary';
 
   /** The key the chosen view is kept under, in this module's own store. */
   const VIEW_KEY = 'power-page-view';
@@ -60,10 +78,23 @@
   let fault = $state.raw<unknown>(undefined);
   /** The printer whose default is being changed. */
   let busyPrinter = $state('');
+  /** What "Turn off idle printers" did, until it is closed. */
+  let allOff = $state.raw<AllOffResult | undefined>(undefined);
   let view = $state(host.store.get(VIEW_KEY) === 'cards' ? 'cards' : 'table');
-  let pane = $state(host.store.get(PANE_KEY) === 'energy' ? 'energy' : 'now');
+  const askedPane = askedInAddress(PANE_PARAM);
+  const keptPane = host.store.get(PANE_KEY) === 'energy' ? 'energy' : 'now';
+  let pane = $state(
+    askedPane === 'energy' || askedPane === 'now' ? askedPane : keptPane,
+  );
 
   onMount(() => power.watch());
+
+  // Today and this month are shown on "Now" only, so they are read for it only.
+  $effect(() => {
+    if (pane !== 'now') return undefined;
+
+    return power.watchSummary();
+  });
 
   const overview = $derived(power.overview);
   const views = $derived(viewModes(['table', 'cards']));
@@ -88,6 +119,40 @@
   );
   const without = $derived(host.fleet.devices.length - rows.length);
   const totals = $derived(summaryOf(rows));
+
+  const summary = $derived(power.summary);
+  /** What the fleet costs an hour at what it draws now, with a price. */
+  const perHour = $derived(
+    summary === undefined || summary.price_now === null || totals.metered === 0
+      ? undefined
+      : formatCost((totals.watts / 1000) * summary.price_now, summary.currency),
+  );
+
+  /** What a card of today or of this month says. */
+  const periodCard = (
+    figures: EnergyFigures,
+    currency: string,
+  ): { value: string | undefined; caption: string | undefined } => {
+    const fact = factOf(figures);
+    if (!hasFigure(fact)) {
+      return { value: undefined, caption: factText(t, fact) };
+    }
+
+    const cost =
+      figures.cost === null ? undefined : formatCost(figures.cost, currency);
+    if (fact === 'partly') {
+      // The sum is too low, which the Energy tab says of the same figure.
+      return {
+        value: formatEnergy(figures.energy_wh),
+        caption:
+          cost === undefined
+            ? factText(t, fact)
+            : t('power.page.total.partly', { cost }),
+      };
+    }
+
+    return { value: formatEnergy(figures.energy_wh), caption: cost };
+  };
 
   const pickView = (next: string): void => {
     if (next !== 'table' && next !== 'cards') return;
@@ -120,6 +185,10 @@
     {#snippet actions()}
       <div class="flex flex-wrap items-center justify-end gap-2">
         {#if pane === 'now'}
+          <AllOff
+            {rows}
+            onresult={(result: AllOffResult | undefined) => (allOff = result)}
+          />
           <ViewModeToggle
             value={view}
             onValueChange={pickView}
@@ -185,7 +254,12 @@
             </EmptyState>
           {:else}
             <div
-              class="grid grid-cols-2 gap-3 md:grid-cols-4"
+              class={[
+                'grid grid-cols-2 gap-3',
+                summary?.recording === false
+                  ? 'md:grid-cols-4'
+                  : 'md:grid-cols-3',
+              ]}
               data-part="totals"
             >
               <StatusCard
@@ -198,7 +272,16 @@
                 caption={t('power.page.total.metered', {
                   count: totals.metered,
                 })}
-              />
+              >
+                {#if perHour !== undefined}
+                  <p
+                    class="text-caption text-muted-foreground"
+                    data-part="per-hour"
+                  >
+                    {t('power.page.total.perHour', { cost: perHour })}
+                  </p>
+                {/if}
+              </StatusCard>
               <StatusCard
                 edge
                 tone={totals.on > 0 ? 'active' : 'quiet'}
@@ -215,6 +298,31 @@
                 value={formatEnergy(totals.energyWh)}
                 caption={t('power.page.total.energyNote')}
               />
+              {#if summary?.recording}
+                {@const today = periodCard(summary.today, summary.currency)}
+                {@const month = periodCard(
+                  summary.this_month,
+                  summary.currency,
+                )}
+                <div class="contents" data-part="today">
+                  <StatusCard
+                    edge
+                    tone={today.value === undefined ? 'quiet' : 'idle'}
+                    title={t('power.page.total.today')}
+                    value={today.value}
+                    caption={today.caption}
+                  />
+                </div>
+                <div class="contents" data-part="month">
+                  <StatusCard
+                    edge
+                    tone={month.value === undefined ? 'quiet' : 'idle'}
+                    title={t('power.page.total.month')}
+                    value={month.value}
+                    caption={month.caption}
+                  />
+                </div>
+              {/if}
               <StatusCard
                 edge
                 tone={totals.silent > 0 ? 'fault' : 'quiet'}
@@ -224,6 +332,41 @@
             </div>
 
             <FaultNote fault={fault ?? power.overviewFault} />
+
+            {#if allOff !== undefined}
+              <Alert
+                variant={allOff.stayed.length > 0 ? 'warning' : 'success'}
+                data-part="all-off-result"
+              >
+                <AlertTitle>
+                  {t('power.page.allOff.done', { count: allOff.done })}
+                </AlertTitle>
+                <AlertDescription>
+                  <div class="flex flex-col items-start gap-2">
+                    {#if allOff.stayed.length > 0}
+                      <p>{t('power.page.allOff.skipped')}</p>
+                      <ul class="list-disc ps-5">
+                        {#each allOff.stayed as stayed (stayed.id)}
+                          <li data-printer={stayed.id}>
+                            {t('power.page.allOff.item', {
+                              printer: stayed.name,
+                              reason: stayed.reason,
+                            })}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onclick={() => (allOff = undefined)}
+                    >
+                      {t('power.page.allOff.close')}
+                    </Button>
+                  </div>
+                </AlertDescription>
+              </Alert>
+            {/if}
 
             {#if view === 'cards'}
               <ul
@@ -290,9 +433,26 @@
                               class="inline-flex flex-wrap items-center gap-2"
                             >
                               <PlugBadge plugState={row.state} />
+                              {#if tripped(row.entry?.plug)}
+                                <Badge
+                                  variant="destructive"
+                                  data-part="protection"
+                                >
+                                  {t('power.protection.badge')}
+                                </Badge>
+                              {/if}
                               {#if row.entry?.config.auto_off_after_print}
                                 <Badge variant="outline">
                                   {t('power.page.autoOff')}
+                                </Badge>
+                              {/if}
+                              {#if row.state === 'on' && row.entry?.idle_off_remaining_sec !== undefined}
+                                <Badge variant="outline" data-part="idle-off">
+                                  {t('power.page.idleOff', {
+                                    span: formatCountdown(
+                                      row.entry.idle_off_remaining_sec,
+                                    ),
+                                  })}
                                 </Badge>
                               {/if}
                             </span>

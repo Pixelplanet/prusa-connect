@@ -49,6 +49,8 @@ export interface PlugSettings {
   keep_ha_token?: boolean | undefined;
   auto_off_cooldown_sec: number;
   confirm_turn_off: boolean;
+  /** Minutes a printer may be on and idle before it is turned off. 0 = off. */
+  idle_off_min: number;
 }
 
 export interface SettingsResponse {
@@ -105,6 +107,8 @@ export interface DeviceConfig {
   /** The plug turns off after every print. */
   auto_off_default?: boolean | undefined;
   cooldown_sec?: number | undefined;
+  /** Left out: the global idle time counts. 0: never. Else own minutes. */
+  idle_off_min?: number | undefined;
 }
 
 export function effectiveDriver(
@@ -183,6 +187,15 @@ export interface PlugTelemetry {
   current_amps?: number | null;
   last_error?: string;
   updated_at?: string;
+  /** The plug's Wi-Fi signal, when it said one. */
+  wifi_dbm?: number;
+  /** Why the plug turned itself off: overpower, overtemp, a voltage. */
+  protection?: string;
+  /**
+   * What the relay does when the power comes back after a cut: off, on,
+   * last, toggle, always_on, delayed_on or switch. The plug's own setting.
+   */
+  after_power_cut?: string;
 }
 
 /** A reading a plug gave, or undefined for one it never gave. Never a zero. */
@@ -203,6 +216,8 @@ export interface PowerSession {
   energy_wh: number;
   avg_watts: number;
   peak_watts: number;
+  /** Priced by the rule of the Energy tab. Null with no price. */
+  cost?: number | null;
 }
 
 export interface PrintPowerRecord {
@@ -220,6 +235,10 @@ export interface PrintPowerRecord {
   metered_sec?: number;
   /** The print ended while nothing was sampled, so its end is the last sample. */
   end_estimated?: boolean;
+  /** Set on a running print whose printer went away: when it did. */
+  away_since?: string;
+  /** Null with no price, and for a print with no reading. */
+  cost?: number | null;
 }
 
 export interface PowerStatus {
@@ -243,6 +262,13 @@ export interface PowerStatus {
   auto_off_error?: string;
   /** Why the printer stayed on after its last print: cancelled or failed. */
   auto_off_kept?: string;
+  /** The idle time that counts for this printer in minutes, 0 for none. */
+  idle_off_min?: number;
+  /** The idle clock runs: the printer is on, reachable and not busy. */
+  idle_off_pending?: boolean;
+  idle_off_remaining_sec?: number;
+  /** Why the plug could not be turned off after the idle time. */
+  idle_off_error?: string;
   default_cooldown_sec: number;
   confirm_turn_off?: boolean;
   poll_interval_sec?: number;
@@ -250,6 +276,9 @@ export interface PowerStatus {
   session_usage?: PowerSession;
   current_print_usage?: PrintPowerRecord;
   print_history?: PrintPowerRecord[];
+  /** The label of the costs above, '' when none is set. */
+  currency?: string;
+  price_set?: boolean;
 }
 
 export interface AssignmentsResponse {
@@ -276,6 +305,8 @@ export interface OverviewEntry {
   can_operate?: boolean;
   session_usage?: PowerSession;
   current_print_usage?: PrintPowerRecord;
+  /** Seconds until the idle turn-off, only while its clock runs. */
+  idle_off_remaining_sec?: number;
 }
 
 /** Every printer with a plug the person may see, in one answer. */
@@ -295,8 +326,11 @@ export interface OverviewResponse {
 /** The length of the period the Energy view shows. */
 export type EnergySpan = 'day' | 'week' | 'month' | 'year';
 
-/** The table a CSV file holds: one row per period and printer, or per print. */
-export type EnergyTable = 'periods' | 'prints';
+/**
+ * The table a CSV file holds: one row per period and printer, per print, or
+ * per file name.
+ */
+export type EnergyTable = 'periods' | 'prints' | 'files';
 
 /** A price per kWh, with an optional second price for the night hours. */
 export interface PriceChange {
@@ -366,6 +400,15 @@ export interface EnergyFigures {
   observed_sec: number;
   on_sec: number;
   metered_sec: number;
+  /** The energy that went into prints. The three parts add up to energy_wh. */
+  print_wh?: number;
+  idle_wh?: number;
+  /** Null with no price. */
+  idle_cost?: number | null;
+  /** Energy of records that do not say whether a print ran. */
+  split_unknown_wh?: number;
+  /** Part of the split is worked out from the print records. */
+  split_estimated?: boolean;
 }
 
 /** One period of the span: an hour, a day or a month. */
@@ -400,6 +443,22 @@ export interface EnergyPrint {
   metered_sec: number;
   peak_watts: number;
   end_estimated?: boolean;
+}
+
+/** Every print of one file name in the span. */
+export interface EnergyFile {
+  /** '' for prints with no known name. */
+  file_name: string;
+  prints: number;
+  /** Failed, cancelled or interrupted. */
+  not_finished: number;
+  /** Prints with a reading. Energy and cost are theirs. */
+  measured: number;
+  energy_wh: number;
+  cost: number | null;
+  /** Over the prints that finished with a reading, null with none. */
+  avg_wh: number | null;
+  avg_cost: number | null;
 }
 
 export interface EnergyReport {
@@ -442,6 +501,35 @@ export interface EnergyReport {
   prints_wh: number;
   prints_cost: number | null;
   prints_dropped: number;
+  /** Most energy first, at most 200. `files_total` counts all. */
+  files?: EnergyFile[];
+  files_total?: number;
+}
+
+/** One printer's part of the summary. */
+export interface EnergySummaryPrinter {
+  device_id: string;
+  today: EnergyFigures;
+  this_month: EnergyFigures;
+}
+
+/** Today and this month for every printer the person may see. */
+export interface EnergySummary {
+  /** The site day and month the figures are for. */
+  day: string;
+  month: string;
+  currency: string;
+  price_set: boolean;
+  /** The price per kWh that counts now, null with no price. */
+  price_now: number | null;
+  night_now: boolean;
+  /** More than one price counts in this month. */
+  price_changed: boolean;
+  recording: boolean;
+  today: EnergyFigures;
+  this_month: EnergyFigures;
+  /** Every printer with a record this month. */
+  printers: EnergySummaryPrinter[];
 }
 
 /** One part of a CSV file. The parts join to the whole file. */
@@ -556,6 +644,15 @@ const opPostAutoOff: Operation = {
   anonymous: false,
 };
 
+const opPostIdleOff: Operation = {
+  id: 'post-device-idle-off',
+  method: 'POST',
+  path: `${BASE}/devices/{device_id}/idle-off`,
+  body: 'application/json',
+  response: 'json',
+  anonymous: false,
+};
+
 const opGetEnergySettings: Operation = {
   id: 'get-energy-settings',
   method: 'GET',
@@ -577,6 +674,14 @@ const opGetEnergy: Operation = {
   id: 'get-energy-report',
   method: 'GET',
   path: `${BASE}/energy`,
+  response: 'json',
+  anonymous: false,
+};
+
+const opGetEnergySummary: Operation = {
+  id: 'get-energy-summary',
+  method: 'GET',
+  path: `${BASE}/energy/summary`,
   response: 'json',
   anonymous: false,
 };
@@ -637,10 +742,15 @@ export function createApi(host: Pick<ModuleHost, 'client'>) {
         body: config,
       }),
 
-    sendPower: (deviceId: string, action: 'on' | 'off' | 'toggle') =>
+    /** `idleOnly` leaves a printer on that Connect cannot reach. */
+    sendPower: (
+      deviceId: string,
+      action: 'on' | 'off' | 'toggle',
+      idleOnly = false,
+    ) =>
       t.call<PowerStatus>(opPostPower, {
         path: { device_id: deviceId },
-        body: { action },
+        body: idleOnly ? { action, idle_only: true } : { action },
       }),
 
     /** `asDefault` sets what the printer does after every print. */
@@ -648,6 +758,13 @@ export function createApi(host: Pick<ModuleHost, 'client'>) {
       t.call<PowerStatus>(opPostAutoOff, {
         path: { device_id: deviceId },
         body: asDefault ? { enabled, default: enabled } : { enabled },
+      }),
+
+    /** Starts the idle wait of a printer again. */
+    keepOn: (deviceId: string) =>
+      t.call<PowerStatus>(opPostIdleOff, {
+        path: { device_id: deviceId },
+        body: { action: 'keep' },
       }),
 
     getEnergySettings: (signal?: AbortSignal) =>
@@ -662,6 +779,9 @@ export function createApi(host: Pick<ModuleHost, 'client'>) {
         { query: energyQueryOf(query) },
         signal,
       ),
+
+    getEnergySummary: (signal?: AbortSignal) =>
+      t.call<EnergySummary>(opGetEnergySummary, {}, signal),
 
     /**
      * One part of a CSV file. `asOf` is the `as_of` the first part answered,

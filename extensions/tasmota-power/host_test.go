@@ -12,6 +12,7 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 
+	"github.com/prusa3d/prusa-connect/sdk/diagnosticsapi"
 	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
 )
 
@@ -468,5 +469,59 @@ func TestHistoryAskedIsClamped(t *testing.T) {
 		if got := historyAsked(raw); got != want {
 			t.Errorf("historyAsked(%q) = %v, want %v", raw, got, want)
 		}
+	}
+}
+
+// The overview says how long an idle printer has left, and only for a
+// printer whose idle time runs.
+func TestTheOverviewCarriesTheIdleCountdown(t *testing.T) {
+	m, clock, cfg := idleModule(10)
+	other := seedPlug(m, DeviceConfig{Driver: DriverTasmotaHTTP, HTTPHost: "plug-2.lan"}, "OFF", 0)
+	m.configs["p2"] = other
+	all := overviewOptions{visible: func(string) bool { return true }}
+
+	for _, entry := range m.buildOverview(all).Devices {
+		if entry.IdleOffRemainingSec != nil {
+			t.Fatalf("%s has a countdown before its idle time runs", entry.DeviceID)
+		}
+	}
+
+	idleAfter(m, clock, cfg, printerIdle, 0)
+	m.idleTick("p2", other, printerIdle, 10*time.Minute, clock.now())
+	clock.add(4 * time.Minute)
+	entries := m.buildOverview(all).Devices
+	if len(entries) != 2 || entries[0].DeviceID != "p1" {
+		t.Fatalf("overview = %+v", entries)
+	}
+	if left := entries[0].IdleOffRemainingSec; left == nil || *left != 360 {
+		t.Fatalf("p1 has %v seconds left, want 360", left)
+	}
+	if entries[1].IdleOffRemainingSec != nil {
+		t.Fatalf("a plug that is off has a countdown: %d", *entries[1].IdleOffRemainingSec)
+	}
+
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(raw), `"idle_off_remaining_sec":360`); got != 1 {
+		t.Fatalf("the countdown is in the answer %d times: %s", got, raw)
+	}
+
+	// Past its time and not yet off, it reads 0 and not less.
+	clock.add(time.Hour)
+	if left := m.buildOverview(all).Devices[0].IdleOffRemainingSec; left == nil || *left != 0 {
+		t.Fatalf("an idle time that is over reads %v", left)
+	}
+}
+
+// The host asks only a module that says so for its diagnostics.
+func TestInfoServesDiagnostics(t *testing.T) {
+	info := moduleInfo()
+	if !info.Answers(diagnosticsapi.MethodCollect) || !info.Answers(wirerpc.MethodConfigure) {
+		t.Fatalf("serves = %v", info.Serves)
+	}
+	if info.Name != name || info.Version != release {
+		t.Fatalf("info = %+v", info)
 	}
 }

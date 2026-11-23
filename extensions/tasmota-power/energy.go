@@ -70,17 +70,23 @@ const (
 	maxTariffs       = 100
 
 	maxPrintsPerMonth  = 5000      // per printer
-	maxCachedSlotRows  = 2_000_000 // parsed day files kept in memory, 16 bytes a row: 32 MB
+	maxCachedSlotRows  = 1_600_000 // parsed day files kept in memory, 20 bytes a row: 32 MB
 	reportPrintLimit   = 200
 	reportPrinterLimit = 500
+	reportFileLimit    = 200
 	exportChunkRows    = 2000
 	exportChunkBytes   = 600 << 10
 )
 
 // slotRow is one printer's quarter hour:
-// [slot 0..95, Wh, observed s, plug-on s, metered s, flags].
+// [slot 0..95, Wh, observed s, plug-on s, metered s, flags, split s, print Wh].
 // flags is 0. Bit 1 is kept for energy read from the plug's own counter.
-type slotRow [6]float64
+// "split s" is the observed time for which the build that recorded it said
+// whether a print ran, and "print Wh" the energy that went into a print
+// record in that time. An earlier build wrote six values, which reads as a
+// split time of 0: not recorded. It also drops the two values from every row
+// of a day it writes again, which reads the same way.
+type slotRow [8]float64
 
 type dayFile struct {
 	V       int                  `json:"v"`
@@ -96,13 +102,23 @@ type printsFile struct {
 }
 
 // slotAcc is the part of a slot that is not on disk yet.
-type slotAcc struct{ Wh, Obs, On, Met float64 }
+// Kn is the observed time the print share is known for, and Prt that share.
+type slotAcc struct{ Wh, Obs, On, Met, Kn, Prt float64 }
+
+// splitExact says the print share covers all the slot holds, and not only
+// the part a build that keeps it recorded. A slot with no split time at all
+// is one of an earlier build, however short it is.
+func (a slotAcc) splitExact() bool {
+	return a.Kn > 0 && a.Kn >= a.Obs-1
+}
 
 func (a *slotAcc) add(b slotAcc) {
 	a.Wh += b.Wh
 	a.Obs += b.Obs
 	a.On += b.On
 	a.Met += b.Met
+	a.Kn += b.Kn
+	a.Prt += b.Prt
 }
 
 type pendingPrint struct {
@@ -135,10 +151,15 @@ type cachedSlot struct {
 	Slot         uint8
 	Wh           float32
 	Obs, On, Met uint16
+	Kn           uint16
+	Prt          float32
 }
 
 func (c cachedSlot) acc() slotAcc {
-	return slotAcc{Wh: float64(c.Wh), Obs: float64(c.Obs) / 10, On: float64(c.On) / 10, Met: float64(c.Met) / 10}
+	return slotAcc{
+		Wh: float64(c.Wh), Obs: float64(c.Obs) / 10, On: float64(c.On) / 10, Met: float64(c.Met) / 10,
+		Kn: float64(c.Kn) / 10, Prt: float64(c.Prt),
+	}
 }
 
 type cachedDay struct {
@@ -176,6 +197,9 @@ type energyStep struct {
 	observed bool // relay state known and the plug reachable
 	on       bool
 	metered  bool // on, with a fresh reading
+	// printing says the energy of this step went into a print record. It is
+	// set where that is done, so the slots and the print records agree.
+	printing bool
 }
 
 // plugStaleLocked says the plug cannot be told to be in the state memory
@@ -273,6 +297,10 @@ func (m *module) recordEnergyLocked(deviceID string, from, to time.Time, step en
 			acc.Met += sec
 		}
 		acc.Wh += wh * sec / total
+		acc.Kn += sec
+		if step.printing {
+			acc.Prt += wh * sec / total
+		}
 	}
 }
 
@@ -402,7 +430,10 @@ func unpackRows(rows []slotRow) (slots [slotsPerDay]slotAcc, flags [slotsPerDay]
 		if !ok {
 			continue
 		}
-		slots[i].add(slotAcc{Wh: row[1], Obs: clampSec(row[2]), On: clampSec(row[3]), Met: clampSec(row[4])})
+		slots[i].add(slotAcc{
+			Wh: row[1], Obs: clampSec(row[2]), On: clampSec(row[3]), Met: clampSec(row[4]),
+			Kn: clampSec(row[6]), Prt: math.Max(0, finiteOr(row[7], 0)),
+		})
 		flags[i] = row[5]
 	}
 	return slots, flags
@@ -426,13 +457,18 @@ func mergeDay(f *dayFile, day string, part map[string]*[slotsPerDay]slotAcc) {
 			if obs <= 0 {
 				continue
 			}
+			wh := finiteOr(math.Round(slots[i].Wh*1000)/1000, 0)
 			rows = append(rows, slotRow{
 				float64(i),
-				finiteOr(math.Round(slots[i].Wh*1000)/1000, 0),
+				wh,
 				obs,
 				math.Round(clampSec(slots[i].On)*10) / 10,
 				math.Round(clampSec(slots[i].Met)*10) / 10,
 				flags[i],
+				// The print share: never for more time than was observed,
+				// and never more energy than the slot holds.
+				math.Min(obs, math.Round(clampSec(slots[i].Kn)*10)/10),
+				math.Max(0, math.Min(wh, finiteOr(math.Round(slots[i].Prt*1000)/1000, 0))),
 			})
 		}
 		if len(rows) > 0 {
@@ -457,6 +493,8 @@ func packRows(rows []slotRow) []cachedSlot {
 			Obs:  uint16(math.Round(a.Obs * 10)),
 			On:   uint16(math.Round(a.On * 10)),
 			Met:  uint16(math.Round(a.Met * 10)),
+			Kn:   uint16(math.Round(a.Kn * 10)),
+			Prt:  float32(math.Max(0, math.Min(math.MaxFloat32, a.Prt))),
 		})
 	}
 	return out
@@ -844,6 +882,7 @@ func (m *module) loadEnergy() {
 		}
 	}
 	m.pruneEnergyLocked(dir, m.clock(), false)
+	m.prices.reset()
 }
 
 // pruneEnergy deletes what is older than the keep time, the way the start
@@ -1247,6 +1286,7 @@ func (m *module) changeEnergySettings(c energySettingsChange) (energySettingsRes
 			}
 		}
 		m.energyHeld.Store(&next)
+		m.prices.reset()
 		if chosen {
 			s.keepUnsure = false
 		}

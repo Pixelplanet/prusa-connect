@@ -48,6 +48,7 @@
     finished: 'power.energy.outcome.finished',
     cancelled: 'power.energy.outcome.cancelled',
     failed: 'power.energy.outcome.failed',
+    interrupted: 'power.energy.outcome.interrupted',
   };
 
   /**
