@@ -135,6 +135,12 @@
     saved.settings.has_password && !sameBroker(saved.settings, changes),
   );
 
+  // Saving would drop the saved password, so a broker that signs in by user
+  // name waits until it is typed again. Clearing the user name saves without.
+  const needsPassword = $derived(
+    retype && password === '' && username.trim() !== '',
+  );
+
   const passwordHint = $derived.by((): string => {
     if (retype) return t('power.field.secretAgain');
     if (saved.settings.has_password) return t('power.field.secretSaved');
@@ -457,7 +463,7 @@
       </Button>
       <Button
         type="submit"
-        disabled={!dirty || testing || missingCredentials}
+        disabled={!dirty || testing || missingCredentials || needsPassword}
         pending={saving}
       >
         {t('power.connections.save')}

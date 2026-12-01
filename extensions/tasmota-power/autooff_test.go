@@ -291,6 +291,8 @@ func TestAPlugThatWillNotTurnOffIsReported(t *testing.T) {
 func restartedModule(dir string, cfg DeviceConfig) *module {
 	m := newModule(nil)
 	m.configs["p"] = cfg
+	// The printer was sampled just before the stop.
+	m.usage["p"] = &DeviceUsage{LastSampleAt: time.Now()}
 	m.setDataDir(dir)
 	m.loadAutoOff()
 	return m
@@ -1016,5 +1018,109 @@ func TestAWaitAfterAPrintIsBounded(t *testing.T) {
 	}
 	if got := normalizeSettings(Settings{AutoOffCooldownSec: 300}); got.AutoOffCooldownSec != 300 {
 		t.Errorf("a wait of 300 s was saved as %d", got.AutoOffCooldownSec)
+	}
+}
+
+// After a long stop the wait after a print starts again from the first look.
+// The printer may have been turned on by hand in the meantime.
+func TestTheWaitStartsAgainAfterALongStop(t *testing.T) {
+	dir := t.TempDir()
+	finished := time.Now().Add(-10 * time.Hour)
+	wait := time.Hour
+	running := printerPrinting
+	running.JobID = "job-1"
+	over := printerSafety{Connected: true, PrinterState: "IDLE", CanTurnOff: true, LastJobID: "job-1", LastJobOutcome: "finished"}
+
+	m := restartedModule(dir, armedPlug)
+	m.autoOffDue("p", running, wait, finished.Add(-time.Minute))
+	m.autoOffDue("p", over, wait, finished) // the wait begins
+	m.saveAutoOffIfChanged()
+
+	for name, sampled := range map[string]time.Time{"sampled long ago": finished, "never sampled": {}} {
+		restarted := newModule(nil)
+		restarted.configs["p"] = armedPlug
+		if !sampled.IsZero() {
+			restarted.usage["p"] = &DeviceUsage{LastSampleAt: sampled}
+		}
+		restarted.setDataDir(dir)
+		restarted.loadAutoOff()
+
+		now := time.Now()
+		if restarted.autoOffDue("p", over, wait, now) {
+			t.Fatalf("%s: the printer was turned off at once after a long stop", name)
+		}
+		if restarted.autoOffDue("p", over, wait, now.Add(wait-time.Second)) {
+			t.Fatalf("%s: the plug was due before a new wait was over", name)
+		}
+		if !restarted.autoOffDue("p", over, wait, now.Add(wait)) {
+			t.Fatalf("%s: the plug was not due after a new wait", name)
+		}
+	}
+}
+
+// A tick that took a copy of the config before a person saved it changes
+// only whether the printer is armed, and nothing for a plug that changed.
+func TestTheTickKeepsAConfigSavedMeanwhile(t *testing.T) {
+	m := newModule(nil)
+	m.setDataDir(t.TempDir())
+	idle := 30
+	stale := DeviceConfig{Driver: DriverTasmota, TasmotaTopic: "plug", AutoOffAfterPrint: true}
+	if err := m.saveConfig(t.Context(), "p", stale); err != nil {
+		t.Fatal(err)
+	}
+	saved := stale
+	saved.IdleOffMin = &idle
+	saved.AutoOffDefault = true
+	if err := m.saveConfig(t.Context(), "p", saved); err != nil {
+		t.Fatal(err)
+	}
+
+	m.updateConfig("p", stale, func(cur *DeviceConfig) { cur.AutoOffAfterPrint = cur.AutoOffDefault })
+	got, _ := m.getConfig(t.Context(), "p")
+	if got.IdleOffMin == nil || *got.IdleOffMin != idle || !got.AutoOffDefault || !got.AutoOffAfterPrint {
+		t.Fatalf("the config saved meanwhile was lost: %+v", got)
+	}
+	var onDisk map[string]DeviceConfig
+	raw, err := os.ReadFile(filepath.Join(m.dataDir, configsFileName))
+	if err != nil || json.Unmarshal(raw, &onDisk) != nil || onDisk["p"].IdleOffMin == nil {
+		t.Fatalf("configs.json lost the config saved meanwhile: %s %v", raw, err)
+	}
+
+	moved := saved
+	moved.TasmotaTopic = "other"
+	moved.AutoOffAfterPrint = false
+	if err := m.saveConfig(t.Context(), "p", moved); err != nil {
+		t.Fatal(err)
+	}
+	m.updateConfig("p", stale, func(cur *DeviceConfig) { cur.AutoOffAfterPrint = true })
+	if got, _ := m.getConfig(t.Context(), "p"); got.AutoOffAfterPrint {
+		t.Fatal("a tick for the old plug armed the new one")
+	}
+
+	delete(m.configs, "p")
+	m.updateConfig("p", moved, func(cur *DeviceConfig) { cur.AutoOffAfterPrint = true })
+	if _, ok := m.configs["p"]; ok {
+		t.Fatal("a tick put back a printer that was removed")
+	}
+}
+
+// Saves from more than one goroutine leave the newest config on disk.
+func TestConcurrentConfigSavesLeaveTheNewestOnDisk(t *testing.T) {
+	m := newModule(nil)
+	m.setDataDir(t.TempDir())
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			_ = m.saveConfig(t.Context(), fmt.Sprintf("p%d", i), DeviceConfig{Driver: DriverTasmota, TasmotaTopic: fmt.Sprintf("plug%d", i)})
+		})
+	}
+	wg.Wait()
+	var onDisk map[string]DeviceConfig
+	raw, err := os.ReadFile(filepath.Join(m.dataDir, configsFileName))
+	if err != nil || json.Unmarshal(raw, &onDisk) != nil {
+		t.Fatal(err)
+	}
+	if len(onDisk) != 20 {
+		t.Fatalf("configs.json holds %d printers, want 20", len(onDisk))
 	}
 }

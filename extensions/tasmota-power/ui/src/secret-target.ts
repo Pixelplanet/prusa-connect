@@ -12,22 +12,58 @@ type Broker = Pick<
 const same = (a: string | undefined, b: string | undefined): boolean =>
   (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase();
 
+const MQTT_PORT = 1883;
+const MQTT_TLS_PORT = 8883;
+const MAX_PORT = 65535;
+
 /**
- * Whether `next` sends the MQTT password where `saved` sends it. The built-in
- * broker runs inside the extension, so its password leaves for nowhere.
+ * The broker a form names, read as the process reads it: a scheme says only
+ * whether TLS is on, a port in the host counts when no port is set, and an
+ * unset port is the default one.
+ */
+const brokerOf = (b: Partial<Broker>): string => {
+  let host = (b.mqtt_host ?? '').trim();
+  let tls = b.mqtt_tls === true;
+  let port = b.mqtt_port ?? 0;
+  if (host.includes('://') || host.includes(':')) {
+    let rest = host;
+    const cut = rest.indexOf('://');
+    if (cut >= 0) {
+      const scheme = rest.slice(0, cut).toLowerCase();
+      if (scheme === 'ssl' || scheme === 'tls' || scheme === 'mqtts')
+        tls = true;
+      rest = rest.slice(cut + 3);
+    }
+    rest = rest.split('/')[0] ?? '';
+    rest = rest.slice(rest.lastIndexOf('@') + 1);
+    const withPort = /^(\[[^\]]*\]|[^:]*):(\d+)$/.exec(rest);
+    let name = rest.replace(/^\[|\]$/g, '');
+    if (withPort !== null) {
+      name = (withPort[1] ?? '').replace(/^\[|\]$/g, '');
+      const n = Number(withPort[2]);
+      if (n > 0 && n <= MAX_PORT && !(port > 0)) port = n;
+    }
+    if (name !== '') host = name;
+  }
+  if (!(port > 0 && port <= MAX_PORT)) port = tls ? MQTT_TLS_PORT : MQTT_PORT;
+
+  return `${tls ? 'ssl' : 'tcp'}://${host.toLowerCase()}:${String(port)}`;
+};
+
+/**
+ * Whether `next` uses the MQTT password where `saved` uses it. A switch
+ * between the built-in broker and an external one counts as a change either
+ * way: the password of one is never given to the other.
  */
 export const sameBroker = (
   saved: Partial<Broker> | undefined,
   next: Partial<Broker>,
 ): boolean => {
-  if (next.mqtt_builtin === true) return true;
-  if (saved === undefined || saved.mqtt_builtin === true) return false;
+  if (saved === undefined) return false;
+  if (saved.mqtt_builtin === true || next.mqtt_builtin === true)
+    return saved.mqtt_builtin === true && next.mqtt_builtin === true;
 
-  return (
-    same(saved.mqtt_host, next.mqtt_host) &&
-    saved.mqtt_port === next.mqtt_port &&
-    saved.mqtt_tls === next.mqtt_tls
-  );
+  return brokerOf(saved) === brokerOf(next);
 };
 
 /** The scheme, host and port of a Home Assistant URL, or nothing. */
@@ -48,4 +84,14 @@ export const sameHaServer = (
   next: string | undefined,
 ): boolean => originOf(saved) === originOf(next);
 
-export const samePlugHost = same;
+/** A plug address as the process stores it: no `http://`, no trailing `/`. */
+const plugHostOf = (raw: string | undefined): string =>
+  (raw ?? '')
+    .trim()
+    .replace(/^http:\/\//i, '')
+    .replace(/\/+$/, '');
+
+export const samePlugHost = (
+  a: string | undefined,
+  b: string | undefined,
+): boolean => same(plugHostOf(a), plugHostOf(b));

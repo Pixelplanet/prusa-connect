@@ -37,7 +37,9 @@ func TestKeepPasswordOnlyForTheSameBroker(t *testing.T) {
 		{"other host", Settings{MQTTHost: "evil.example", MQTTTLS: true}, false},
 		{"other port", Settings{MQTTHost: "broker.lan", MQTTTLS: true, MQTTPort: 9000}, false},
 		{"TLS turned off", Settings{MQTTHost: "broker.lan"}, false},
-		{"built-in broker", Settings{MQTTBuiltin: true, MQTTHost: "192.168.1.5"}, true},
+		{"written with a scheme", Settings{MQTTHost: "mqtts://broker.lan"}, true},
+		{"written with the port", Settings{MQTTHost: "broker.lan:8883", MQTTTLS: true}, true},
+		{"built-in broker", Settings{MQTTBuiltin: true, MQTTHost: "192.168.1.5"}, false},
 	}
 	for _, c := range cases {
 		next := normalizeSettings(c.next)
@@ -55,6 +57,12 @@ func TestKeepPasswordOnlyForTheSameBroker(t *testing.T) {
 	next := normalizeSettings(Settings{MQTTHost: "evil.example"})
 	if err := keepPassword(ask, builtin, &next); !errors.Is(err, errPasswordNeedsRetype) {
 		t.Errorf("built-in to external: err = %v, want a refusal", err)
+	}
+
+	// The built-in broker keeps its own password.
+	next = normalizeSettings(Settings{MQTTBuiltin: true, MQTTUsername: "plugs"})
+	if err := keepPassword(ask, builtin, &next); err != nil || next.MQTTPassword != "pw" {
+		t.Errorf("built-in to built-in: err = %v, password = %q", err, next.MQTTPassword)
 	}
 
 	// A password typed now goes where the person sends it.
@@ -87,6 +95,26 @@ func TestKeepHATokenOnlyForTheSameServer(t *testing.T) {
 		}
 		if !c.keep && (!errors.Is(err, errTokenNeedsRetype) || next.HAToken != "") {
 			t.Errorf("%s: err = %v, token = %q, want a refusal and no token", c.url, err, next.HAToken)
+		}
+	}
+}
+
+// The origin leaves a default port out, as the browser does, so the form
+// and the process agree on what is the same server.
+func TestHAOriginLeavesTheDefaultPortOut(t *testing.T) {
+	cases := map[string]string{
+		"https://ha.example.com":        "https://ha.example.com",
+		"https://HA.example.com:443/x":  "https://ha.example.com",
+		"http://ha.lan:80":              "http://ha.lan",
+		"http://ha.lan:443":             "http://ha.lan:443",
+		"https://ha.lan:8123":           "https://ha.lan:8123",
+		"http://[fd00::1]:80":           "http://[fd00::1]",
+		"http://[fd00::1]:8123":         "http://[fd00::1]:8123",
+		"":                              "",
+	}
+	for raw, want := range cases {
+		if got := haOrigin(raw); got != want {
+			t.Errorf("haOrigin(%q) = %q, want %q", raw, got, want)
 		}
 	}
 }
@@ -260,7 +288,7 @@ func TestATimedOutTasmotaPlugDoesNotNameItsPassword(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 
 	m := newModule(nil)
-	m.httpClient = &http.Client{Timeout: 100 * time.Millisecond}
+	m.httpClient = newHTTPClient(100 * time.Millisecond)
 	cfg := normalizeDeviceConfig(DeviceConfig{Driver: DriverTasmotaHTTP, HTTPHost: srv.URL, HTTPPassword: "hunter2pw"})
 
 	err := m.switchHTTPPlugVerified(t.Context(), cfg, 1, false)

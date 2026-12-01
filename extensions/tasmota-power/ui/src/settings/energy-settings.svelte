@@ -146,6 +146,8 @@
 
   /** An empty price field means "no price", which is not a wrong price. */
   const priceEmpty = $derived(price.trim() === '');
+  // Saving an empty price deletes every saved price, past ones included.
+  const clearing = $derived(priceEmpty && savedPrice !== null);
   const priceInvalid = $derived(!priceEmpty && decimalOf(price) === undefined);
   const nightPriceInvalid = $derived(
     !priceEmpty && night && decimalOf(nightPrice) === undefined,
@@ -422,6 +424,12 @@
           <p class="text-muted-foreground text-xs" data-part="price-invalid">
             {t('power.automation.energy.price.invalid')}
           </p>
+        {:else if clearing}
+          <Alert variant="warning" data-part="price-clearing">
+            <AlertDescription>
+              {t('power.automation.energy.price.clearing')}
+            </AlertDescription>
+          </Alert>
         {/if}
 
         <SettingRow

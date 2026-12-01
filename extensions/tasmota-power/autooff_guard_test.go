@@ -88,6 +88,41 @@ func TestTheIdleTimeDoesNotRunDuringTheWaitAfterAPrint(t *testing.T) {
 	}
 }
 
+// A printer that drops off right after its print stopped gets the same grace
+// for the print's outcome as one that is still there.
+func TestAPrinterThatDropsOffWaitsForThePrintsOutcome(t *testing.T) {
+	now := time.Now()
+	running := printerPrinting
+	running.JobID = "job-1"
+	away := printerSafety{CanTurnOff: true}
+	cancelled := away
+	cancelled.LastJobID, cancelled.LastJobOutcome = "job-1", "cancelled"
+
+	for _, tc := range []struct {
+		name string
+		last printerSafety
+		due  bool
+	}{
+		{"no outcome", away, true},
+		{"cancelled", cancelled, false},
+	} {
+		m := newModule(nil)
+		m.autoOffDue("p", running, 0, now)
+		if m.autoOffDue("p", printerIdle, 0, now) {
+			t.Fatalf("%s: due before the outcome grace", tc.name)
+		}
+		if m.autoOffDue("p", away, 0, now.Add(5*time.Second)) {
+			t.Fatalf("%s: a printer that dropped off was due within the outcome grace", tc.name)
+		}
+		if due := m.autoOffDue("p", tc.last, 0, now.Add(16*time.Second)); due != tc.due {
+			t.Fatalf("%s: due %v after the grace, want %v", tc.name, due, tc.due)
+		}
+		if !tc.due && m.trackers["p"].kept != "cancelled" {
+			t.Fatalf("%s: kept %q, want cancelled", tc.name, m.trackers["p"].kept)
+		}
+	}
+}
+
 func TestKeepOnPressedDuringTheLastLookKeepsThePrinterOn(t *testing.T) {
 	m, clock, cfg, plug, events := steppedModule(t, DeviceConfig{}, Settings{IdleOffMin: 10})
 

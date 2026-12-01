@@ -108,7 +108,7 @@ func normalizeBaseURL(raw string) string {
 		s = "http://" + s
 	}
 	u, err := url.Parse(s)
-	if err != nil || strings.TrimSpace(u.Host) == "" {
+	if err != nil || strings.TrimSpace(u.Host) == "" || !portAllowed(u.Port()) {
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -932,6 +932,9 @@ func (m *module) shellyHTTPRequest(ctx context.Context, cfg DeviceConfig, pathAn
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
+	if isRedirect(resp.StatusCode) {
+		return resp.StatusCode, nil, redirectError("Shelly plug", resp.StatusCode)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
 		return resp.StatusCode, nil, err
@@ -1217,6 +1220,9 @@ func (m *module) haHTTPRequest(ctx context.Context, s Settings, method, apiPath 
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
+	if isRedirect(resp.StatusCode) {
+		return resp.StatusCode, nil, redirectError("Home Assistant", resp.StatusCode)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return resp.StatusCode, nil, err
@@ -1290,6 +1296,33 @@ func (m *module) fetchHAEntities(ctx context.Context, s Settings) ([]HAEntity, e
 	return out, nil
 }
 
+// errUnsupportedHAEntity is the refusal for an entity the extension does not
+// switch or read, such as a cover, lock, alarm, script or automation.
+var errUnsupportedHAEntity = errors.New("unsupported Home Assistant entity (use a switch, input_boolean, light or fan, and a sensor for power)")
+
+// validHAEntity reports whether id is an entity the extension may act on: a
+// switch, input_boolean, light or fan, or with power a sensor. The ids the
+// entity picker offers are of these domains.
+func validHAEntity(id string, power bool) bool {
+	domain, object, ok := strings.Cut(id, ".")
+	if !ok || object == "" {
+		return false
+	}
+	for _, c := range object {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	if power {
+		return domain == "sensor"
+	}
+	switch domain {
+	case "switch", "input_boolean", "light", "fan":
+		return true
+	}
+	return false
+}
+
 func (m *module) pollHomeAssistantPlug(ctx context.Context, cfg DeviceConfig) error {
 	entityID := strings.TrimSpace(cfg.HAEntityID)
 	if entityID == "" {
@@ -1298,7 +1331,13 @@ func (m *module) pollHomeAssistantPlug(ctx context.Context, cfg DeviceConfig) er
 	key := cfg.plugKey()
 	s := m.settings()
 
-	_, raw, err := m.haHTTPRequest(ctx, s, http.MethodGet, "/api/states/"+url.PathEscape(entityID), nil)
+	var raw []byte
+	var err error
+	if validHAEntity(entityID, false) {
+		_, raw, err = m.haHTTPRequest(ctx, s, http.MethodGet, "/api/states/"+url.PathEscape(entityID), nil)
+	} else {
+		err = errUnsupportedHAEntity
+	}
 	if err != nil {
 		m.mu.Lock()
 		plug := m.ensureDriverPlugLocked(key, DriverHomeAssistant, entityID)
@@ -1324,7 +1363,7 @@ func (m *module) pollHomeAssistantPlug(ctx context.Context, cfg DeviceConfig) er
 	// last one must not stand: energy would go on counting from it.
 	var wattsPtr *float64
 	pEnt := strings.TrimSpace(cfg.HAPowerEntityID)
-	if pEnt != "" {
+	if pEnt != "" && validHAEntity(pEnt, true) {
 		if _, pRaw, pErr := m.haHTTPRequest(ctx, s, http.MethodGet, "/api/states/"+url.PathEscape(pEnt), nil); pErr == nil {
 			var pSt struct {
 				State      string `json:"state"`
@@ -1395,6 +1434,9 @@ func (m *module) switchHomeAssistantPlugVerified(ctx context.Context, cfg Device
 	if entityID == "" {
 		return errors.New("Home Assistant entity_id is required")
 	}
+	if !validHAEntity(entityID, false) {
+		return errUnsupportedHAEntity
+	}
 	s := m.settings()
 	service := "turn_off"
 	wantState := "OFF"
@@ -1408,18 +1450,51 @@ func (m *module) switchHomeAssistantPlugVerified(ctx context.Context, cfg Device
 	if err != nil {
 		return err
 	}
-	if pollErr := m.pollHomeAssistantPlug(ctx, cfg); pollErr != nil {
-		return pollErr
+	return m.confirmHomeAssistantState(ctx, cfg, wantState)
+}
+
+// Many Home Assistant integrations change an entity's state a moment after
+// the service call returned, so the state is read again for a while before
+// a switch counts as refused, as the MQTT drivers wait for their answer.
+var (
+	haConfirmWait = 2500 * time.Millisecond
+	haConfirmStep = 250 * time.Millisecond
+)
+
+// confirmHomeAssistantState reads the entity until it reports wantState. It
+// gives up at once when the entity is unavailable or unknown, and otherwise
+// after haConfirmWait.
+func (m *module) confirmHomeAssistantState(ctx context.Context, cfg DeviceConfig, wantState string) error {
+	deadline := time.Now().Add(haConfirmWait)
+	key := cfg.plugKey()
+	var lastErr error
+	for {
+		lastErr = m.pollHomeAssistantPlug(ctx, cfg)
+		got, lost, reason := "", false, ""
+		m.mu.RLock()
+		if plug := m.plugs[key]; plug != nil {
+			got = plug.relayState(1)
+			if lastErr == nil && plug.Online != nil && !*plug.Online {
+				lost, reason = true, plug.LastError
+			}
+		}
+		m.mu.RUnlock()
+		if lastErr == nil && got == wantState {
+			return nil
+		}
+		if lost {
+			return fmt.Errorf("Home Assistant entity did not confirm %s (%s)", wantState, reason)
+		}
+		if !time.Now().Add(haConfirmStep).Before(deadline) {
+			if lastErr != nil {
+				return lastErr
+			}
+			return fmt.Errorf("Home Assistant entity did not confirm %s within %s (reported %s)", wantState, haConfirmWait, got)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(haConfirmStep):
+		}
 	}
-	m.mu.RLock()
-	plug := m.plugs[cfg.plugKey()]
-	got := ""
-	if plug != nil {
-		got = plug.relayState(1)
-	}
-	m.mu.RUnlock()
-	if got == wantState {
-		return nil
-	}
-	return fmt.Errorf("Home Assistant entity did not confirm %s (reported %s)", wantState, got)
 }

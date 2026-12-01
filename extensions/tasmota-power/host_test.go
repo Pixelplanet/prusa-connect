@@ -105,6 +105,40 @@ func TestHostPinsWinOverSavedSettings(t *testing.T) {
 	}
 }
 
+// A pin in the host's settings that names another broker or Home Assistant
+// never receives the password or token saved for the old address.
+func TestAPinnedAddressDoesNotGetTheSavedSecrets(t *testing.T) {
+	m := newModule(nil)
+	m.setDataDir(t.TempDir())
+	saved := normalizeSettings(Settings{
+		MQTTHost: "10.0.0.5", MQTTUsername: "plugs", MQTTPassword: "secret",
+		HAURL: "http://ha.lan:8123", HAToken: "token",
+	})
+	if err := m.writeSettingsToDisk(saved); err != nil {
+		t.Fatal(err)
+	}
+
+	m.setHostConfig(hostSettings{Settings: Settings{MQTTHost: "10.0.0.5", HAURL: "http://ha.lan:8123/"}}, wirerpc.Grants{})
+	if got := m.startSettings(hostSettings{}); got.MQTTPassword != "secret" || got.HAToken != "token" {
+		t.Fatalf("a pin naming the saved addresses lost the secrets: %+v", got)
+	}
+
+	m.setHostConfig(hostSettings{Settings: Settings{MQTTHost: "collector.example", HAURL: "http://collector.example:8123"}}, wirerpc.Grants{})
+	got := m.startSettings(hostSettings{})
+	if got.MQTTHost != "collector.example" || got.HAURL != "http://collector.example:8123" {
+		t.Fatalf("pins not applied: %+v", got)
+	}
+	if got.MQTTPassword != "" || got.HasPassword || got.HAToken != "" || got.HasHAToken {
+		t.Fatalf("a pinned new address got the saved secrets: %+v", got)
+	}
+
+	// settings.json keeps them, so removing the pin brings them back.
+	m.setHostConfig(hostSettings{}, wirerpc.Grants{})
+	if got = m.startSettings(hostSettings{}); got.MQTTPassword != "secret" || got.HAToken != "token" {
+		t.Fatalf("removing the pin did not bring the secrets back: %+v", got)
+	}
+}
+
 // A new install has saved nothing and is sent nothing. It runs on the
 // defaults the code names, never on the zero value of each setting.
 func TestNewInstallStartsOnTheDefaults(t *testing.T) {
@@ -372,6 +406,57 @@ func TestParseBrokerURL(t *testing.T) {
 		if host != tc.host || port != tc.port || useTLS != tc.tls {
 			t.Errorf("parseBrokerURL(%q) = %q %d %v, want %q %d %v", tc.raw, host, port, useTLS, tc.host, tc.port, tc.tls)
 		}
+	}
+}
+
+// A port outside 1 to 65535 is no address: the plug and Home Assistant
+// addresses are refused, and the broker falls back to its default port.
+func TestAddressesTakeOnlyTCPPorts(t *testing.T) {
+	for raw, want := range map[string]string{
+		"192.168.1.20":         "192.168.1.20",
+		"192.168.1.20:8080":    "192.168.1.20:8080",
+		"192.168.1.20:0":       "",
+		"192.168.1.20:65536":   "",
+		"https://plug.lan:443": "https://plug.lan:443",
+	} {
+		if got := normalizeHTTPHost(raw); got != want {
+			t.Errorf("normalizeHTTPHost(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	for raw, want := range map[string]string{
+		"http://ha.lan:8123":  "http://ha.lan:8123",
+		"http://ha.lan:99999": "",
+		"http://ha.lan:0":     "",
+	} {
+		if got := normalizeBaseURL(raw); got != want {
+			t.Errorf("normalizeBaseURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	if got := normalizeSettings(Settings{MQTTHost: "broker.lan", MQTTPort: 70000}); got.MQTTPort != defaultMQTTPort {
+		t.Errorf("mqtt port 70000 became %d, want the default %d", got.MQTTPort, defaultMQTTPort)
+	}
+	if _, port, _ := parseBrokerURL("broker.lan:70000"); port != 0 {
+		t.Errorf("parseBrokerURL kept port %d", port)
+	}
+}
+
+// The reachability check of the built-in broker dials only a port module.yaml
+// declares for the broker address.
+func TestTheReachabilityCheckDialsOnlyDeclaredPorts(t *testing.T) {
+	brk, err := StartEmbeddedBroker("127.0.0.1:0", "plugs", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = brk.Close() }()
+	if brk.Port() == defaultMQTTPort || brk.Port() == defaultMQTTTLSPort {
+		t.Skip("the free port is a declared one")
+	}
+	m := newModule(nil)
+	if warn := m.probeBuiltinBrokerReachability(brk, "192.0.2.1"); warn != "" {
+		t.Fatalf("probed an undeclared port: %q", warn)
+	}
+	if n := brk.AcceptedCount(); n != 0 {
+		t.Fatalf("the check opened %d connections", n)
 	}
 }
 

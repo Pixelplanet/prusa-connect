@@ -21,26 +21,33 @@ var (
 	errPlugPasswordRetype  = errors.New("The plug's address changed. Enter its password again: a saved password is used only with the plug it was saved for.")
 )
 
-// sameBroker answers whether next would send the MQTT password to the broker
-// saved sends it to. The built-in broker runs in this process, so a password
-// that goes to it leaves for nowhere. Turning TLS off counts as a change.
+// sameBroker answers whether next would use the MQTT password where saved
+// uses it. A switch between the built-in broker and an external one counts
+// as a change either way: the password of one is never given to the other.
+// Turning TLS off counts as a change too.
 func sameBroker(saved, next Settings) bool {
-	if next.MQTTBuiltin {
-		return true
-	}
-	if saved.MQTTBuiltin {
-		return false
+	if saved.MQTTBuiltin || next.MQTTBuiltin {
+		return saved.MQTTBuiltin && next.MQTTBuiltin
 	}
 	return strings.EqualFold(saved.brokerURL(), next.brokerURL())
 }
 
-// haOrigin is the scheme, host and port of a Home Assistant URL, or "".
+// haOrigin is the scheme, host and port of a Home Assistant URL, or "". A
+// default port is left out, as the browser leaves it out.
 func haOrigin(raw string) string {
 	u, err := url.Parse(normalizeBaseURL(raw))
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	return strings.ToLower(u.Scheme + "://" + u.Host)
+	scheme := strings.ToLower(u.Scheme)
+	host := u.Hostname()
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if p := u.Port(); p != "" && !(p == "443" && scheme == "https") && !(p == "80" && scheme == "http") {
+		host = net.JoinHostPort(u.Hostname(), p)
+	}
+	return strings.ToLower(scheme + "://" + host)
 }
 
 // keepPassword fills next's MQTT password with the saved one when the request

@@ -37,7 +37,7 @@ import (
 const (
 	name    = "tasmota-power"
 	logName = "tasmota-power-control"
-	release = extension.Version("0.5.9")
+	release = extension.Version("0.6.3")
 
 	defaultMQTTPort     = 1883
 	defaultMQTTTLSPort  = 8883
@@ -140,7 +140,7 @@ func normalizeSettings(s Settings) Settings {
 	}
 	s.MQTTHost = strings.TrimSpace(s.MQTTHost)
 	s.MQTTBroker = ""
-	if s.MQTTPort <= 0 {
+	if s.MQTTPort <= 0 || s.MQTTPort > maxPort {
 		if s.MQTTTLS && !s.MQTTBuiltin {
 			s.MQTTPort = defaultMQTTTLSPort
 		} else {
@@ -209,12 +209,25 @@ func parseBrokerURL(raw string) (host string, port int, useTLS bool) {
 		b = b[at+1:]
 	}
 	if h, p, err := net.SplitHostPort(b); err == nil {
-		if n, err := strconv.Atoi(p); err == nil && n > 0 {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 && n <= maxPort {
 			port = n
 		}
 		return h, port, useTLS
 	}
 	return strings.Trim(b, "[]"), 0, useTLS
+}
+
+// maxPort is the highest TCP port.
+const maxPort = 65535
+
+// portAllowed answers whether the port written in an address, if any, is a
+// TCP port. An empty port means the scheme's default.
+func portAllowed(p string) bool {
+	if p == "" {
+		return true
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n > 0 && n <= maxPort
 }
 
 func (s Settings) mqttConfigured() bool {
@@ -432,7 +445,7 @@ func normalizeHTTPHost(raw string) string {
 		s = "http://" + s
 	}
 	u, err := url.Parse(s)
-	if err != nil || strings.TrimSpace(u.Host) == "" {
+	if err != nil || strings.TrimSpace(u.Host) == "" || !portAllowed(u.Port()) {
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -858,6 +871,13 @@ type module struct {
 	// autoOffSaveMu makes one save of autooff.json follow another, so the
 	// state taken last is the one written last.
 	autoOffSaveMu sync.Mutex
+	// configsSaveMu and usageSaveMu do the same for configs.json and
+	// usage.json. Each is taken before mu, never while mu is held.
+	configsSaveMu sync.Mutex
+	usageSaveMu   sync.Mutex
+	// listPrinters reads every printer Connect lists; nil reads the host.
+	// Tests set it, since they have no device API.
+	listPrinters func(ctx context.Context) (map[string]string, error)
 	// idle is since when each printer is on with nothing to do, for the
 	// printers an idle time counts for.
 	idle map[string]*idleClock
@@ -907,7 +927,7 @@ func newModule(conn *wirerpc.Conn) *module {
 	m := &module{
 		devices:    deviceapi.NewClient(conn),
 		access:     accessapi.NewClient(conn),
-		httpClient: &http.Client{Timeout: 5 * time.Second},
+		httpClient: newHTTPClient(5 * time.Second),
 		plugs:      make(map[string]*PlugTelemetry),
 		configs:    make(map[string]DeviceConfig),
 		trackers:   make(map[string]*autoOffTracker),
@@ -969,7 +989,23 @@ func (m *module) startSettings(sent hostSettings) Settings {
 		_ = m.writeSettingsToDisk(effective)
 	}
 
-	return m.applyHostPins(effective)
+	return withoutMovedSecrets(normalizeSettings(effective), m.applyHostPins(effective))
+}
+
+// withoutMovedSecrets is next without a saved password or token whose address
+// a pin in the host's settings changed. A secret is used only with the
+// address it was saved for. Only the running settings lose it, so removing
+// the pin brings it back.
+func withoutMovedSecrets(saved, next Settings) Settings {
+	if next.MQTTPassword != "" && !sameBroker(saved, next) {
+		next.MQTTPassword = ""
+		next.HasPassword = false
+	}
+	if next.HAToken != "" && haOrigin(saved.HAURL) != haOrigin(next.HAURL) {
+		next.HAToken = ""
+		next.HasHAToken = false
+	}
+	return next
 }
 
 // applyHostPins writes the values the operator pinned in the host's settings
@@ -1387,6 +1423,8 @@ func (m *module) loadAllUsage() {
 }
 
 func (m *module) saveAllUsage() error {
+	m.usageSaveMu.Lock()
+	defer m.usageSaveMu.Unlock()
 	m.mu.Lock()
 	dir := m.dataDir
 	if dir == "" {
@@ -1568,6 +1606,8 @@ func (m *module) saveConfig(_ context.Context, deviceID string, cfg DeviceConfig
 	keepHTTPPw := cfg.KeepHTTPPassword
 	cfg = normalizeDeviceConfig(cfg)
 
+	m.configsSaveMu.Lock()
+	defer m.configsSaveMu.Unlock()
 	m.mu.Lock()
 	if existing, ok := m.configs[deviceID]; ok && cfg.usesHTTP() && cfg.HTTPHost != "" && cfg.HTTPPassword == "" && keepHTTPPw && existing.HTTPPassword != "" {
 		// A saved password is kept only for the plug it was saved for.
@@ -1578,6 +1618,13 @@ func (m *module) saveConfig(_ context.Context, deviceID string, cfg DeviceConfig
 		cfg.HTTPPassword = existing.HTTPPassword
 		cfg.HasHTTPPassword = cfg.HTTPPassword != ""
 	}
+	return m.storeConfigLocked(deviceID, cfg)
+}
+
+// storeConfigLocked puts cfg in place for deviceID, drops what no longer
+// fits it and writes configs.json. The caller holds configsSaveMu and mu;
+// mu is released here.
+func (m *module) storeConfigLocked(deviceID string, cfg DeviceConfig) error {
 	m.configs[deviceID] = cfg
 	if !cfg.AutoOffAfterPrint {
 		delete(m.trackers, deviceID)
@@ -1666,6 +1713,11 @@ func (m *module) probeBuiltinBrokerReachability(brk *EmbeddedBroker, rawHost str
 	}
 	host, _, _ := parseBrokerURL(strings.TrimSpace(rawHost))
 	if host == "" || host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost") {
+		return ""
+	}
+	// module.yaml declares the MQTT ports for this address. A broker granted
+	// another port is not checked.
+	if p := brk.Port(); p != defaultMQTTPort && p != defaultMQTTTLSPort {
 		return ""
 	}
 	before := brk.AcceptedCount()
@@ -2616,8 +2668,27 @@ func (m *module) getHTTPClient() *http.Client {
 	if m.httpClient != nil {
 		return m.httpClient
 	}
-	return &http.Client{Timeout: 5 * time.Second}
+	return newHTTPClient(5 * time.Second)
 }
+
+// newHTTPClient returns the client for plugs and Home Assistant. It follows no
+// redirect: a redirect may name a host that no egress entry declares, so the
+// 3xx answer is handed back and the caller treats it as an error.
+func newHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// redirectError is the error for a 3xx answer, which is never followed.
+func redirectError(who string, status int) error {
+	return fmt.Errorf("%s answered with a redirect (HTTP %d); enter the final address instead", who, status)
+}
+
+func isRedirect(status int) bool { return status >= 300 && status < 400 }
 
 func (m *module) tasmotaHTTPGet(ctx context.Context, cfg DeviceConfig, cmnd string) ([]byte, error) {
 	base := cfg.httpBaseURL()
@@ -2655,6 +2726,9 @@ func (m *module) tasmotaHTTPGet(ctx context.Context, cfg DeviceConfig, cmnd stri
 		return nil, withoutURL(err)
 	}
 	defer resp.Body.Close()
+	if isRedirect(resp.StatusCode) {
+		return nil, redirectError("plug", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
@@ -3586,6 +3660,7 @@ func (m *module) loadAutoOff() {
 		}
 	}
 
+	now := m.clock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// A file that could not be used is written anew on the first change.
@@ -3597,7 +3672,15 @@ func (m *module) loadAutoOff() {
 		}
 		if tr := saved.Tracker; tr != nil && cfg.AutoOffAfterPrint {
 			restored := &autoOffTracker{sawActive: tr.SawActive, fired: tr.Fired, jobID: tr.JobID, kept: tr.Kept, restored: true}
-			if tr.FinishedAt != nil && tr.FinishedAt.UTC().Year() >= minSaneYear {
+			// A wait runs on only when the extension was away for a moment,
+			// as the idle time does. After a longer stop the printer may
+			// have been turned on again, and the wait starts anew.
+			fresh := false
+			if u := m.usage[id]; u != nil && !u.LastSampleAt.IsZero() {
+				gap := now.Sub(u.LastSampleAt)
+				fresh = gap >= 0 && gap <= idleGapGrace
+			}
+			if fresh && tr.FinishedAt != nil && tr.FinishedAt.UTC().Year() >= minSaneYear {
 				at := *tr.FinishedAt
 				restored.finishedAt = &at
 			}
@@ -3886,8 +3969,19 @@ func (m *module) autoOffDue(deviceID string, safety printerSafety, cooldown time
 	// over stays over: the wait that began then runs on. After a restart
 	// nothing is known of the printer until it was seen once: it may have
 	// started its next print while nobody watched.
+	// The server's record of the print is still read: a print it records as
+	// cancelled or failed keeps the power on, and one with no outcome yet
+	// gets the same outcomeGrace as a printer that is there.
 	if !safety.Connected {
-		return !tr.restored && tr.finishedAt != nil && now.Sub(*tr.finishedAt) >= cooldown
+		if tr.restored || tr.finishedAt == nil {
+			return false
+		}
+		how, reason := safety.printEnd(tr.jobID)
+		if how == endNotFinished {
+			*tr = autoOffTracker{fired: true, kept: reason}
+			return false
+		}
+		return now.Sub(*tr.finishedAt) >= autoOffWait(how, cooldown)
 	}
 
 	// The first look after a restart. A print the printer and the server no
@@ -3930,15 +4024,18 @@ func (m *module) autoOffDue(deviceID string, safety printerSafety, cooldown time
 		tr.finishedAt = &at
 	}
 
-	// The server records how a print ended a moment after the printer stops.
-	// Until it has, the wait is at least outcomeGrace, so a short wait does
-	// not turn off a printer whose print turns out to be cancelled.
-	wait := cooldown
-	if how == endUnknown && wait < outcomeGrace {
-		wait = outcomeGrace
-	}
+	return now.Sub(*tr.finishedAt) >= autoOffWait(how, cooldown)
+}
 
-	return now.Sub(*tr.finishedAt) >= wait
+// autoOffWait is how long after a print ended the plug is turned off. The
+// server records how a print ended a moment after the printer stops. Until it
+// has, the wait is at least outcomeGrace, so a short wait does not turn off a
+// printer whose print turns out to be cancelled.
+func autoOffWait(how printEnd, cooldown time.Duration) time.Duration {
+	if how == endUnknown && cooldown < outcomeGrace {
+		return outcomeGrace
+	}
+	return cooldown
 }
 
 // noteAutoOffFault keeps why the plug could not be turned off after a print,
@@ -4053,6 +4150,25 @@ func (m *module) stepPrinter(ctx context.Context, deviceID string, cfg DeviceCon
 	return dirty, active
 }
 
+// updateConfig applies change to the config saved for deviceID now, not to
+// the copy a tick began with, and saves it. A person may have saved the
+// config while the tick waited for a plug. Nothing is saved when the printer
+// is gone or its plug or relay is no longer the one in was.
+func (m *module) updateConfig(deviceID string, was DeviceConfig, change func(*DeviceConfig)) {
+	m.configsSaveMu.Lock()
+	defer m.configsSaveMu.Unlock()
+	m.mu.Lock()
+	cur, ok := m.configs[deviceID]
+	if !ok || cur.plugKey() != was.plugKey() || cur.relayIndex() != was.relayIndex() {
+		m.mu.Unlock()
+		return
+	}
+	change(&cur)
+	if err := m.storeConfigLocked(deviceID, cur); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: save config: %v\n", logName, err)
+	}
+}
+
 // afterPrintStep turns a printer off that is armed, has finished its print
 // and has waited. It reports whether it turned the plug off.
 func (m *module) afterPrintStep(ctx context.Context, deviceID string, cfg DeviceConfig, safety printerSafety, recheck func() (printerSafety, error)) bool {
@@ -4060,8 +4176,11 @@ func (m *module) afterPrintStep(ctx context.Context, deviceID string, cfg Device
 		// Switched off for one print on a printer that turns off by
 		// default: the default comes back when the print after it starts.
 		if cfg.AutoOffDefault && m.skippedPrintIsOver(deviceID, safety) {
-			cfg.AutoOffAfterPrint = true
-			_ = m.saveConfig(ctx, deviceID, cfg)
+			m.updateConfig(deviceID, cfg, func(cur *DeviceConfig) {
+				if cur.AutoOffDefault {
+					cur.AutoOffAfterPrint = true
+				}
+			})
 		}
 		return false
 	}
@@ -4108,8 +4227,10 @@ func (m *module) afterPrintStep(ctx context.Context, deviceID string, cfg Device
 	}
 
 	fmt.Fprintf(os.Stderr, "%s: auto-off triggered for printer %q [%s] (plug %s relay %d)\n", logName, safety.DeviceName, deviceID, cfg.plugKey(), cfg.relayIndex())
-	cfg = m.afterAutoOff(deviceID, cfg)
-	_ = m.saveConfig(ctx, deviceID, cfg)
+	m.afterAutoOff(deviceID, cfg)
+	m.updateConfig(deviceID, cfg, func(cur *DeviceConfig) {
+		cur.AutoOffAfterPrint = cur.AutoOffDefault
+	})
 	m.emitEvent(ctx, endpointAutoOffDone, deviceID, autoOffEvent{
 		DeviceID: deviceID, DeviceName: safety.DeviceName, JobID: jobID, Reason: reasonPrintFinished,
 	})
@@ -4438,6 +4559,55 @@ func (m *module) visiblePrinters(ctx context.Context, principal string) (map[str
 	}
 }
 
+// removedPrinters answers which of ids Connect no longer lists. When the list
+// cannot be read it answers none, so an assignment is never taken for one of
+// a removed printer on a guess.
+func (m *module) removedPrinters(ctx context.Context, ids []string) map[string]bool {
+	if len(ids) == 0 {
+		return nil
+	}
+	list := m.listPrinters
+	if list == nil {
+		list = func(ctx context.Context) (map[string]string, error) { return m.visiblePrinters(ctx, "") }
+	}
+	listed, err := list(ctx)
+	if err != nil || len(listed) == 0 {
+		return nil
+	}
+	gone := make(map[string]bool)
+	for _, id := range ids {
+		if _, ok := listed[id]; !ok {
+			gone[id] = true
+		}
+	}
+	return gone
+}
+
+// forgetPrinters drops the plug assignment and the auto-off state of printers
+// Connect no longer lists, and writes configs.json.
+func (m *module) forgetPrinters(ids []string) error {
+	m.configsSaveMu.Lock()
+	defer m.configsSaveMu.Unlock()
+	m.mu.Lock()
+	for _, id := range ids {
+		delete(m.configs, id)
+		delete(m.trackers, id)
+		delete(m.skips, id)
+		delete(m.idle, id)
+		delete(m.lost, id)
+	}
+	dir := m.dataDir
+	snapshot := make(map[string]DeviceConfig, len(m.configs))
+	for k, v := range m.configs {
+		snapshot[k] = v
+	}
+	m.mu.Unlock()
+	if dir == "" {
+		return nil
+	}
+	return writeJSONAtomic(filepath.Join(dir, configsFileName), snapshot)
+}
+
 type statusResponse struct {
 	DeviceID            string         `json:"device_id"`
 	MQTTConfigured      bool           `json:"mqtt_configured"`
@@ -4673,14 +4843,20 @@ func (m *module) routes() http.Handler {
 		s := m.settings()
 		m.mu.RLock()
 		configsCopy := make(map[string]DeviceConfig, len(m.configs))
+		ids := make([]string, 0, len(m.configs))
 		for k, v := range m.configs {
 			configsCopy[k] = v.redacted()
+			ids = append(ids, k)
 		}
 		discovered := m.discoveredListLocked()
 		up := m.mqttUp
 		broker := m.mqttBroker
 		errMsg := m.mqttError
 		m.mu.RUnlock()
+		// A printer removed from Connect holds no plug any more.
+		for id := range m.removedPrinters(r.Context(), ids) {
+			delete(configsCopy, id)
+		}
 		var haEntities []HAEntity
 		if s.haConfigured() {
 			haEntities, _ = m.fetchHAEntities(r.Context(), s)
@@ -4748,19 +4924,45 @@ func (m *module) routes() http.Handler {
 			refuse(w, r, InvalidInput.New("invalid HTTP plug IP, hostname, or URL"))
 			return
 		}
+		if body.effectiveDriver() == DriverHomeAssistant {
+			ent := strings.TrimSpace(body.HAEntityID)
+			pEnt := strings.TrimSpace(body.HAPowerEntityID)
+			if (ent != "" && !validHAEntity(ent, false)) || (pEnt != "" && !validHAEntity(pEnt, true)) {
+				refuse(w, r, InvalidInput.New(errUnsupportedHAEntity.Error()))
+				return
+			}
+		}
 		normalizedCfg := normalizeDeviceConfig(body)
 		candidateKey := normalizedCfg.plugKey()
 		relayIdx := normalizedCfg.relayIndex()
 		if candidateKey != "" {
 			m.mu.RLock()
-			var conflictID string
+			var conflicts []string
 			for otherID, otherCfg := range m.configs {
 				if otherID != deviceID && otherCfg.configured() && otherCfg.plugKey() == candidateKey && otherCfg.relayIndex() == relayIdx {
-					conflictID = otherID
-					break
+					conflicts = append(conflicts, otherID)
 				}
 			}
 			m.mu.RUnlock()
+			// The plug of a printer that was removed from Connect is free:
+			// its assignment is dropped, and only a printer Connect still
+			// lists keeps the plug.
+			gone := m.removedPrinters(r.Context(), conflicts)
+			var stale []string
+			conflictID := ""
+			for _, id := range conflicts {
+				if gone[id] {
+					stale = append(stale, id)
+				} else if conflictID == "" {
+					conflictID = id
+				}
+			}
+			if conflictID == "" && len(stale) > 0 {
+				if err := m.forgetPrinters(stale); err != nil {
+					refuse(w, r, InternalError.New(err.Error()))
+					return
+				}
+			}
 			if conflictID != "" {
 				refuse(w, r, TopicInUse.New("plug relay is already assigned to another printer").
 					With(fault.StringParam("topic", candidateKey), fault.StringParam("device", conflictID)))
