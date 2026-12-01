@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.6.3 - 2026-12-01 (test build of 0.6.2)
+## 0.6.3 - 2026-12-01
+
+Test build of release 0.6.2.
 
 ### Fixed
 
